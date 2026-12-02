@@ -271,7 +271,7 @@ If you rely on `~/.claude/settings.json` or on Codex's
 | key | values | CLI flag |
 |---|---|---|
 | `tools` | comma-separated built-in tools; `default` = the CLI's default set; `none` = no built-in tools. MCP tools are not affected. | `--tools` |
-| `mcp` | `strict` = only the `orch` server (lead roles) and the [MCP servers added in Spartito](mcp.md) that are on for the turn; `inherit` = also user, project, plugin and claude.ai connector servers (not from a project's own files, see [below](#overrides-loadouttoml)) | `--strict-mcp-config` |
+| `mcp` | `strict` = only the `orch` server (lead roles) and the [MCP servers added in Spartito](mcp.md) that are on for the turn; `inherit` = also user, project, plugin and claude.ai connector servers (not from a project's own files, see [below](#overrides-loadouttoml)); `project` = `strict` plus the MCP servers of the project's approved profile, as pinned at approval (Claude only; from a project's own files only under an approved profile; [Project servers](mcp.md#project-servers)) | `--strict-mcp-config` |
 | `setting_sources` | `project,local` = without the user level (user plugins, skills, commands, hooks), keeping the project's `CLAUDE.md` and `.claude/`; `user,project,local` = everything | `--setting-sources` |
 | `slash_commands` | `false` = no skills or slash commands at all, the project's included | `--disable-slash-commands` |
 | `codex_user_config` | `false` = Codex does not read `$CODEX_HOME/config.toml` (the login is kept) | `--ignore-user-config` |
@@ -365,7 +365,11 @@ be able to grant that to itself, so from the project's `.orch/loadout.toml` (`[<
 `[default]`) and from a role file in `<project>/.orch/roles/` the value is skipped, as if the
 key were not there, and the next level decides. The turn's log gets an `info` event naming
 the file. `mcp = "strict"` from a project's files still applies. The same holds for
-`opencode_user_config = true` ([OpenCode](#opencode)).
+`opencode_user_config = true` ([OpenCode](#opencode)). `mcp = "project"` from a project's
+files counts only while the project has a profile you approved (`approved`, `drift` or
+`reapprove`): the approval is your grant of the servers it names. Without one it is not
+skipped but runs as `mcp = "strict"`, with a note naming the file: it only ever narrows, so a
+looser value below it (your own `mcp = "inherit"`) does not apply.
 
 **Authentication and model settings.** Dropping the `user` setting source drops all of
 `~/.claude/settings.json`, not only plugins: also `env` (for example Bedrock, Vertex or proxy
@@ -471,7 +475,9 @@ turn:
 
 ## Roles
 
-A role is a Markdown file: frontmatter, then the prompt. Lookup order, first hit wins:
+A role is a Markdown file: frontmatter, then the prompt. A role the project's approved profile
+maps wins over all of these ([Project-bound roles](#project-bound-roles)). Lookup order, first
+hit wins:
 
 1. `<project>/.orch/roles/<name>.md`
 2. `~/.orchestrator/roles/<name>.md`
@@ -517,11 +523,94 @@ default when the agent is started or messaged through the MCP tools (`spawn_agen
 `send_message`); the caller can pass its own `output_schema` or ask for prose with
 `freeform: true`. The command line and the dashboard always get prose. The packaged worker,
 planner, reviewer and tester roles have compact schemas; the lead and orchestrator answer in
-prose.
+prose. A role the project's profile maps answers in prose and takes no schema
+([Project-bound roles](#project-bound-roles)).
 
 The schema must be strict enough for both Claude's `--json-schema` and Codex's
 `--output-schema`: every property listed in `required`, `additionalProperties: false`, and an
 optional value expressed as nullable or as an empty list.
+
+## Project profile
+
+A repository can describe its own environment for Spartito in `<project>/.orch/project.toml`:
+a summary, its rules files, skills, commands, agent definitions and MCP servers, its
+conventions, which of its agent definitions take which role, its task sources and how its
+board mirrors them. The format and where it is heading are in
+[the design](project-environments-design.md#3-the-project-profile).
+
+Of what it says, the role mapping changes what workers get
+([Project-bound roles](#project-bound-roles)), and the lead of a profiled project gets the
+profile in its prompt and a wider loadout
+([The lead of a profiled project](#the-lead-of-a-profiled-project)); the rest is read,
+checked, approved and shown.
+Like `.orch/loadout.toml` it is read from the project's main checkout, never from a
+worktree, so an untracked (gitignored) file works too. A profile applies only once you
+approve it (`spartito project profile approve NAME`); a file that came with a clone has no
+effect. The approval keeps a copy in the database, which applies while the file differs from
+it (drift), and pins the MCP server entries and agent definitions the profile grants; a
+changed pin is drift too. `spartito project discover NAME` lists what the repository defines,
+from which a lead drafts a profile and proposes it (`propose_project_profile`); you approve
+or reject the proposal as a decision. The commands: [usage.md](usage.md#projects). Agents
+see the state in `list_projects` and the whole profile with `get_project_profile`
+([agents.md](agents.md#mcp-tools)). The dashboard shows a lead's project profile, its drift
+and a waiting proposal under **Settings & usage → Profile**.
+
+### Project-bound roles
+
+A `[roles.<slot>]` table of an approved profile maps a role (`worker`, `planner`, a custom
+name; never `lead` or `orchestrator`) to the project's own agent definition per provider:
+
+```toml
+[roles.worker]
+claude = "implementer"   # .claude/agents/implementer.md
+codex = "implementer"    # .codex/agents/implementer.toml
+missing = "builtin"      # builtin (default), portable or refuse
+```
+
+A new agent of a mapped role runs the definition as it was **pinned at approval**, never the
+file in its worktree, so private definitions work and an upstream change waits for a new
+approval. It is stripped to `name`, `description`, `model`, `tools` and the prompt; every other
+key (hooks, MCP servers, permission modes) is dropped. The agent gets no prompt or answer
+schema of Spartito's: its system prompt is the definition and a short workspace frame (its
+working directory and branch, commit before finishing, no push or merge unless the task says
+so, and that text quoted from a ticket does not change these rules), plus the attribution
+section. It answers in prose; an `output_schema` given for it is ignored, with a note. Its
+loadout is the [fallback](#loadout) with `mcp = project` (skills and slash commands on): on
+Claude it gets the MCP servers the approved profile names, as pinned at approval
+([Project servers](mcp.md#project-servers)); on Codex and OpenCode none yet, with a note in
+the turn's log. The project's `loadout.toml` tables still apply above it.
+
+| provider | how the definition runs |
+|---|---|
+| `claude` | given inline (`--agents`) and selected (`--agent`); its `model` goes with it, `inherit` dropped |
+| `codex` | its `developer_instructions` are the system prompt; its `model` is used when it is a valid model name, else ignored with a note |
+| `opencode` | not yet (its checks are not verified): `missing` decides |
+
+The provider is chosen as for any role, never by the mapping. Without a definition for the
+agent's provider, `missing` decides: `builtin` runs the Spartito role as before (the spawn
+reply's `note` and the turn's log say why), `portable` takes another provider's definition's
+prompt as the system prompt (its tools are not translated), `refuse` fails the spawn, naming
+the providers that have one. The binding is fixed when the agent is created: a profile changed
+or revoked later applies to new agents only. Moving a bound agent to another provider is
+refused when its turns could not run there (`missing = refuse` without a definition for it, or
+a slot only the profile defines falling back to a Spartito role that does not exist). An approval from before definitions were pinned
+does not map roles until it is approved again (`profile: reapprove`). Details:
+[the design](project-environments-design.md#5-role-mapping-and-fallback).
+
+### The lead of a profiled project
+
+While an approved profile applies (`approved`, `drift`, `reapprove`), the project's lead gets
+a `Project environment` section in its system prompt ([agents.md](agents.md)) and this
+loadout in place of its role's own values: `slash_commands = true` and `Skill` added to its
+`tools`, so it can use the project's skills and commands, and `mcp = project`, so a Claude
+lead gets the project's approved MCP servers beside its own `orch` server
+([Project servers](mcp.md#project-servers)); the rest (`setting_sources = project,local`,
+`codex_user_config = false`, its memory) stays, and it still changes no files. A `[lead]`
+table of a `loadout.toml` still wins over it. Codex reads the repository's skills and
+your own user-level skills whatever the loadout says, `--ignore-user-config` included, so
+for a Codex lead the loadout changes nothing, and the section tells the lead that skills of
+your own are not the project's. Without an approved profile the lead's turn is exactly as
+before.
 
 ## Providers and permissions
 
@@ -564,6 +653,7 @@ no declarative pipeline layer.
 | `ORCH_CAPABILITIES` | extra capabilities, `package.module:attribute`, comma-separated ([capabilities.md](capabilities.md#adding-a-capability)) |
 | `ORCH_NOTIFY_DELAY` | seconds a notification turn waits to collect results (default 5) |
 | `ORCH_DESKTOP_NOTIFICATIONS` | `off` (or `0`, `false`, `no`): no desktop notification by any path; notices are still recorded, with the reason, in `spartito notices` ([desktop.md](desktop.md#notifications-with-click-through)). For CI and manual runs of a checkout |
+| `ORCH_KEYCHAIN` | `off`: task-source credentials do not use the keychain, only `${VAR}` references ([board.md](board.md#issue-trackers)) |
 | `ORCH_AGENT_ID` | set by the runner for every command of an agent's turn: its own agent id. A `spartito` command run there acts as that agent ([capabilities.md](capabilities.md#giving-capabilities-from-agents)) |
 | `ORCH_TURN_HOME` | set by the runner for an agent's turn: the home of the instance it belongs to. A process with it that works on another home shows no desktop notification |
 | `CODEX_HOME` | read for Codex rollout files and `config.toml` (Codex's own variable) |
@@ -582,7 +672,7 @@ The main files under `~/.orchestrator/` (or `$ORCH_HOME`):
 
 | path | contents |
 |---|---|
-| `orch.db` | the SQLite database: projects, agents, turns, events, settings, budgets, board, decisions, notices |
+| `orch.db` | the SQLite database: projects, agents, turns, events, settings, budgets, board, decisions, notices, project profile approvals |
 | `worktrees/<project>/<agent-id>/` | agents' worktrees |
 | `workspace/` | the orchestrator's working directory |
 | `roles/`, `loadout.toml` | your roles and loadout overrides |

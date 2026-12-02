@@ -190,6 +190,8 @@ input.input.compact { width: 170px; background: var(--bg); color: var(--text); }
 #details th { color: var(--muted); font-weight: normal; text-align: left; }
 #details th, #details td { padding: 1px 14px 1px 0; white-space: nowrap; }
 #details pre { padding: 10px 12px; background: var(--code); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#details h4 { margin: 10px 0 4px; font-size: 12.5px; }
+.profile-actions { display: flex; gap: 6px; margin-bottom: 6px; }
 
 #log { flex: 1; min-height: 0; overflow: auto; padding: 24px; }
 .thread { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }

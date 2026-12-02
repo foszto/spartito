@@ -26,6 +26,7 @@ LAYERS = {
     "service": "core",
     "core": "core",  # every core/ module: dispatch, launcher, ..., delivery, access, reads
     "runner": "runner",
+    "sync": "runner",  # the task-source sync child: a process entry point using the core
     "models": "domain",
     "settings": "domain",
     "roles": "domain",
@@ -39,6 +40,11 @@ LAYERS = {
     "decisions": "domain",  # self-contained feature owning its table
     "capabilities": "domain",  # the registry of agent capabilities and their resolution
     "mcp": "domain",  # MCP servers added in Spartito: entries, checks, what is shown
+    "profiles": "domain",  # the project profile (.orch/project.toml) and its approval
+    "discovery": "domain",  # a project's own environment: discovery, pins, drift
+    "bindings": "domain",  # project-bound roles: a profile's mapping, pinned definitions
+    "lead_env": "domain",  # a profiled project's lead: its Project environment section
+    "sources": "domain",  # task-source adapters, their registry and the board's mirror rule
     "store": "infra",
     "git": "infra",
     "providers": "infra",
@@ -48,6 +54,7 @@ LAYERS = {
     "app_open": "infra",  # requests to the open window of `spartito app`
     "autostart": "infra",  # launchd agent and systemd user unit for `spartito web`
     "memory_guard": "infra",  # hook script used by the Claude provider
+    "keychain": "infra",  # the OS keychain (`security`, `secret-tool`) for source credentials
 }
 # The runner is a process entry point that uses the core (core/lifecycle); the core starts it
 # by command line (core/launcher), never by import.

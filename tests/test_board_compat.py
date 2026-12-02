@@ -38,6 +38,23 @@ LEAD_EXTRA_CHARS["spawn_agent"] += 94  # `capabilities`, and how to add and drop
 LEAD_EXTRA_CHARS["send_message"] = 70  # `capabilities`, and that it stays
 LEAD_EXTRA_CHARS["withdraw_decision"] = 11  # whose decisions a lead withdraws
 LEAD_EXTRA_CHARS["delete_board_item"] = 258  # the whole tool, as listed
+# Project profiles: get_project_profile whole, as listed (254), and list_projects' word on the
+# profile in each project (19).
+LEAD_EXTRA_BUDGET += 254 + 19
+LEAD_EXTRA_CHARS["get_project_profile"] = 254
+LEAD_EXTRA_CHARS["list_projects"] = 19
+# Discovery: propose_project_profile whole, as listed (331).
+LEAD_EXTRA_BUDGET += 331
+LEAD_EXTRA_CHARS["propose_project_profile"] = 331
+# Project-bound workers: spawn_agent's `branch`, and that a mapped role answers in prose (189).
+LEAD_EXTRA_BUDGET += 189
+LEAD_EXTRA_CHARS["spawn_agent"] += 189
+# Task sources: sync_board whole, as listed (249).
+LEAD_EXTRA_BUDGET += 249
+LEAD_EXTRA_CHARS["sync_board"] = 249
+# Resolving a sync conflict: update_board_item's `resolve` and its words (122).
+LEAD_EXTRA_BUDGET += 122
+LEAD_EXTRA_CHARS["update_board_item"] = 122
 # Master's add_project and ask_project_lead as listed (560 + 712): only the orchestrator gets
 # them since the provider choice (they always refused other agents). Taken off master's
 # listing, not off what is new: the budget above still limits what every agent pays.

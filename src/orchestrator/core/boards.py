@@ -12,6 +12,7 @@ from typing import Any, Protocol
 from .. import board, decisions
 from ..errors import OrchestratorError
 from ..models import Agent, Project, Run
+from ..sources import mirror
 from ..store import Store
 from ..timeline import AgentRuns
 from . import board_git
@@ -85,10 +86,13 @@ def board_view(
     an item (blockers, source); readers treat each as optional."""
     board_sync(orch)
     items = orch.board_items(project, state)
+    names = [p.name for p in orch.store.list_projects()]
     view = {
-        "projects": [p.name for p in orch.store.list_projects()],
+        "projects": names,
         "synced_at": board_git.last_sync(),
         "items": [item.to_dict() for item in items],
+        # Each project's task sources and how old their data is ({} without sources).
+        "sources": mirror.ages(orch.store, [project] if project else names),
     }
     lives = board_live(orch, items)
     for shown in view["items"]:
@@ -205,14 +209,35 @@ def _blockers(orch: Facade, items: list[dict[str, Any]]) -> dict[int, list[dict[
     return found
 
 
+def board_links(orch: Facade, item_ids: list[int]) -> dict[int, dict[str, Any]]:
+    """The task-source side of the items, by id: {external: [{source, id, url, status,
+    gone}] (board.externals), conflict: {field: {local, upstream}} or None, gone: whether
+    every linked source no longer has it}; an item without links has none of them."""
+    links = board.externals(orch.store, item_ids)
+    conflicts = board.conflicts(orch.store, item_ids)
+    return {
+        item_id: {
+            "external": found,
+            "conflict": conflicts.get(item_id),
+            "gone": all(link["gone"] for link in found),
+        }
+        for item_id, found in links.items()
+    }
+
+
 def _with_links(orch: Facade, items: list[dict[str, Any]]) -> None:
-    """Add `source` (the message it was made from: {agent_id, event_id, run_id}, or None)
-    and `blockers` (_blockers) to each shown item."""
-    found = board.sources(orch.store, [item["id"] for item in items])
+    """Add `source` (the message it was made from: {agent_id, event_id, run_id}, or None),
+    `blockers` (_blockers) and the task-source keys of board_links (external, conflict,
+    gone: [], None, False without links) to each shown item."""
+    ids = [item["id"] for item in items]
+    found = board.sources(orch.store, ids)
     blockers = _blockers(orch, items)
+    external = board_links(orch, ids)
+    unlinked = {"external": [], "conflict": None, "gone": False}
     for item in items:
         item["source"] = found.get(item["id"])
         item["blockers"] = blockers[item["id"]]
+        item.update(external.get(item["id"], unlinked))
 
 
 def linked_view(
@@ -229,7 +254,8 @@ def linked_detail(orch: Facade, item_id: int) -> dict[str, Any]:
     detail = board_detail(orch, item_id)
     shown = dict(detail["item"])
     _with_links(orch, [shown])
-    return {**detail, "source": shown["source"], "blockers": shown["blockers"]}
+    links = {key: shown[key] for key in ("external", "conflict", "gone")}
+    return {**detail, "source": shown["source"], "blockers": shown["blockers"], **links}
 
 
 def _fit(text: Any, limit: int) -> Any:

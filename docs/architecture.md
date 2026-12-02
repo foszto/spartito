@@ -36,7 +36,7 @@ created, not only the runner's group.
 State lives under `~/.orchestrator/` (or `$ORCH_HOME`):
 
 - `orch.db`: projects, agents, turns, events, usage, settings, budgets, board, decisions,
-  notices;
+  notices, project profile approvals;
 - `worktrees/<project>/<agent-id>/`: the agents' worktrees;
 - `workspace/`: the orchestrator's working directory;
 - `run/`: files about live processes: the running dashboard server's `web.json`, locks and
@@ -147,17 +147,25 @@ src/orchestrator/
     board_git.py     the cached git state of the board items' branches
     code_view.py     an agent's worktree, read-only: changed files, patches, files, contents
     state.py         backups of the state: making, listing and restoring them
+    profiles.py      the project profile: showing, checking, discovering, proposing,
+                     approving and revoking it, drift
+    task_sync.py     where task sources sync: the child process killed at its deadline,
+                     its lock, requests, the dashboard server's timer, shared fetches,
+                     refused credentials
+    credentials.py   task-source credentials: set, remove, list
     costs.py         cost reports from the recorded usage; budgets, their warnings and
                      the opt-in hard stop
     upgrade.py       the version and the kind of install, the explicit check for a newer
                      release on PyPI (the only network request, never automatic), and
                      preparing an upgrade: backup, command, what to restart
   runner.py        one turn in its own detached process
+  sync.py          one project's task-source sync in its own child process
   store.py         SQLite (WAL): the only shared state
   providers/       __init__.py (the registry, `BUILTIN`), base.py (protocol), claude.py,
                    codex.py, opencode.py, locate.py (finding a CLI, the `--version`
                    and login checks),
-                   kit.py (building blocks the providers share)
+                   kit.py (building blocks the providers share), scan.py (the bounded,
+                   contained reads of a repository's agent files for `discover`)
   notify.py        notification turns to parents
   replies.py       results cut to a size budget for agents
   models.py        Project, Agent, Run (one turn), Event
@@ -169,8 +177,20 @@ src/orchestrator/
   memory_guard.py  hook that confines the `memory` key's file writes to the memory directory
   settings.py      tiers and settings, global and per project
   board.py         task board: one item's rules
+  profiles.py      the project profile (.orch/project.toml): its checks, canonical hash,
+                   approvals, proposals and what applies
+  discovery.py     a project's own environment: discovery, the pins of an approval with
+                   their canonical forms, drift and the check at a lead's turn
+  sources/         task sources: __init__.py (the registry, `BUILTIN`, `ORCH_SOURCES`),
+                   base.py (the read-only adapter protocol), markdown.py (`markdown-table`),
+                   mirror.py (what sources said, the merge rule, tombstones), http.py
+                   (the https-only client, the per-host limit), credentials.py
+                   (host-bound credentials and their bindings); tracker adapters are plugins
+  bindings.py      project-bound roles: a profile's role mapping, the pinned definitions
+                   an agent is bound to and what each provider's turn gets of them
   decisions.py     decisions
   keep_awake.py    sleep inhibitor
+  keychain.py      the OS keychain (`security`, `secret-tool`) for task-source credentials
   desktop.py       desktop notifications: the one route of a notice (Spartito's window, its
                    launcher's app, a page, notify-send, `osascript`), its helper and trace
   git.py           worktree handling

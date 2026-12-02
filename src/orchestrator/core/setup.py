@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any, Protocol
 
-from .. import capabilities, providers, roles, settings
+from .. import bindings, capabilities, providers, settings
 from ..errors import NeedsConfirmation, OrchestratorError
 from ..models import Agent, Project
 from ..store import Store
@@ -151,8 +151,12 @@ def effective(orch: Facade, agent: Agent) -> dict[str, str | None]:
     """Model and effort the agent's next turn will use."""
     project = orch.store.get_project(agent.project) if agent.project else None
     try:
-        role = roles.load(agent.role, project.path if project else None)
-    except KeyError:  # the role file was removed; the next turn would fail anyway
+        role = bindings.role_for_agent(
+            agent,
+            project.path if project else None,
+            getattr(providers.PROVIDERS.get(agent.provider), "project_agents", None),
+        )
+    except KeyError, bindings.Refused:  # the next turn would fail anyway
         return {"model": agent.model, "effort": agent.effort}
     return settings.resolve(orch.store, agent, role)
 
@@ -261,6 +265,7 @@ def set_provider(
     if provider == agent.provider:
         return orch.setup(agent.id)
     availability.choose(provider)  # registered and usable, or OrchestratorError
+    check_binding(orch, agent, provider)
     if orch.store.active_runs(agent.id):
         raise OrchestratorError(busy(agent))
     if agent.session_id and not confirm:
@@ -271,6 +276,27 @@ def set_provider(
         )
     _move(orch, agent, provider)
     return orch.setup(agent.id)
+
+
+def check_binding(orch: Facade, agent: Agent, provider: str) -> None:
+    """Refuse moving a project-bound agent to a provider its turns could not run on: its
+    stored binding has no definition there under `missing = refuse`, or falls back to a
+    Spartito role that does not exist (a slot only the profile defines). The same choice
+    as at creation and at each turn (bindings.role_for_agent)."""
+    if agent.binding is None:
+        return
+    project = orch.store.get_project(agent.project) if agent.project else None
+    takes = getattr(providers.PROVIDERS.get(provider), "project_agents", None)
+    moved = replace(agent, provider=provider)
+    try:
+        bindings.role_for_agent(moved, project.path if project else None, takes)
+    except bindings.Refused as exc:
+        raise OrchestratorError(f"{agent.id} cannot move to {provider}: {exc}") from None
+    except KeyError:
+        raise OrchestratorError(
+            f"{agent.id} cannot move to {provider}: role '{agent.role}' has no {provider}"
+            f" definition in its binding and there is no Spartito role '{agent.role}'"
+        ) from None
 
 
 def busy(agent: Agent) -> str:

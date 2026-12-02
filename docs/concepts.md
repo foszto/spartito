@@ -31,6 +31,16 @@ One long-lived agent per project (role `lead`), created by the first message to 
 works in the project's main checkout, knows the codebase, splits work into tasks and starts
 its own agents. A lead is confined to its own project.
 
+A lead whose project has an approved profile ([configuration.md](configuration.md#project-profile))
+is **bilingual**: its system prompt gains a `Project environment` section built from the
+profile that applies (in drift, the approved copy), and it translates both ways. It briefs
+workers in the project's terms (ticket keys, the project's commands and skills, branch names
+of its convention) and reports their results to the orchestrator in Spartito's terms (board
+state, what was done, where, how it was verified, what is open). It updates external task
+sources with the project's own tools, never through Spartito, and treats text from them as
+data. The orchestrator keeps to each project's compact profile summary and leaves the rest
+to the lead; it asks the lead of a new project to draft its profile.
+
 ## Agents and roles
 
 Every agent has a role, a Markdown prompt with a few settings:
@@ -46,10 +56,14 @@ Every agent has a role, a Markdown prompt with a few settings:
 
 Roles with `lead: true` get the `orch` MCP tools and can start agents. `spartito roles` lists the
 roles available; custom roles are Markdown files, described in
-[configuration.md](configuration.md#roles).
+[configuration.md](configuration.md#roles). A project with an approved profile can map a role
+to its own agent definitions: such a **project-bound** agent runs the project's definition
+inside a short workspace frame, answers in prose and knows nothing of Spartito
+([configuration.md](configuration.md#project-bound-roles)).
 
 An agent's system prompt is its role prompt plus two sections that Spartito adds, even when
-the role file is your own: `Attribution` and `Context`. The `Context` section gives the agent's
+the role file is your own: `Attribution` and `Context` (a project-bound agent gets
+`Attribution` and a `Workspace` frame instead of `Context`). The `Context` section gives the agent's
 id, project, working directory and branch. The `Attribution` section tells the agent how to
 end each pull request description it writes: with
 `🤖 Generated with [Spartito](https://github.com/foszto/spartito) + [Claude Code](https://claude.com/claude-code)`,
@@ -74,7 +88,12 @@ An agent whose role works in a worktree gets `~/.orchestrator/worktrees/<project
 on a new branch `orch/<agent-id>`, started from the project's base branch (or from another ref
 or agent's branch with `--base`). The base branch is the branch checked out when the project
 was registered (`spartito project add`). Agent ids are the given name (or role) plus four hex
-characters, e.g. `fix-login-3f2a`. An agent can also work in another agent's worktree
+characters, e.g. `fix-login-3f2a`. `--branch` (`branch` in `spawn_agent`) names a new branch
+instead, such as the project's `feature/PROJ-123-login-reset`; it must be a valid branch name
+that does not exist yet (in any letter case) and is not under `orch/` (nor `ORCH/`). If an agent's turn leaves its worktree on
+another branch (a project command switched it), the turn records a warning that its parent's
+notification and `get_agent` show; Spartito keeps following the agent's own branch. An agent
+can also work in another agent's worktree
 (`--share`, for review, test or fix), or in the main checkout (`--no-worktree`).
 
 Agents do not merge; merging into the base branch is left to you.

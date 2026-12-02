@@ -106,6 +106,7 @@ def test_mcp_servers_and_runners_run_the_interpreter(monkeypatch: pytest.MonkeyP
         return SimpleNamespace(pid=0, wait=lambda: 0)
 
     monkeypatch.setattr(run_launcher.subprocess, "Popen", popen)
+    monkeypatch.setattr(run_launcher.credentials, "env_names", lambda store: [])
     store = SimpleNamespace(update_run=lambda *a, **k: None)
     run_launcher.launch(store, SimpleNamespace(id=7))  # type: ignore[arg-type]
     by_interpreter(started[0], "orchestrator.runner")

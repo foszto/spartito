@@ -100,6 +100,83 @@ def ensure_initial_commit(repo: str | Path) -> bool:
     return True
 
 
+def committed(repo: str | Path, ref: str, paths: list[str], timeout: float) -> set[str] | None:
+    """Which of `paths` (files, relative to the repository) are committed at `ref`, the
+    tree a new worktree starts from; None when git cannot tell (no such ref, timeout)."""
+    if not paths:
+        return set()
+    try:
+        code, out, _ = _run(
+            repo, ("ls-tree", "-r", "-z", "--name-only", ref, "--", *paths), timeout, lenient=True
+        )
+    except GitError:
+        return None
+    return {name for name in out.split("\0") if name} if code == 0 else None
+
+
+def recent_branches(repo: str | Path, count: int, timeout: float) -> list[str]:
+    """The names of the local branches most recently committed to, at most `count`."""
+    try:
+        code, out, _ = _run(
+            repo,
+            ("for-each-ref", "--sort=-committerdate", f"--count={count}",
+             "--format=%(refname:short)", "refs/heads"),
+            timeout,
+            lenient=True,
+        )  # fmt: skip
+    except GitError:
+        return []
+    return out.split() if code == 0 else []
+
+
+def show_file(repo: str | Path, ref: str, path: str, limit: int, timeout: float) -> str | None:
+    """A regular file's text at `ref` (not a link), None when it is missing, a link, larger
+    than `limit` bytes or git cannot tell."""
+    try:
+        code, out, _ = _run(repo, ("ls-tree", "-z", ref, "--", path), timeout, lenient=True)
+        if code != 0 or not out.startswith("100"):  # 100644/100755: a blob; 120000: a link
+            return None
+        code, size, _ = _run(repo, ("cat-file", "-s", f"{ref}:{path}"), timeout)
+        if code != 0 or int(size.strip() or 0) > limit:
+            return None
+        code, text, _ = _run(repo, ("show", f"{ref}:{path}"), timeout, lenient=True)
+    except GitError, ValueError:
+        return None
+    return text if code == 0 else None
+
+
+def read_blob(repo: str | Path, ref: str, path: str, limit: int, timeout: float) -> bytes:
+    """A regular file's bytes at `ref`. `ref:path` is resolved once, by `ls-tree` (its mode
+    and object id), and the size check and the read are of that object, never more than
+    `limit` + 1 bytes of it. Raises GitError saying why not: missing, a link or anything
+    else that is not a regular file, larger than `limit` bytes, or git failed or ran out of
+    time."""
+    code, out, err = _run(repo, ("ls-tree", "-z", ref, "--", path), timeout, lenient=True)
+    if code != 0:
+        raise GitError(f"git ls-tree {ref}: {err.strip()[:200]}")
+    entries = [entry for entry in out.split("\0") if entry]
+    if not entries:
+        raise GitError(f"{path} is not in {ref}")
+    meta, _, name = entries[0].partition("\t")
+    fields = meta.split()
+    if len(entries) != 1 or name != path or len(fields) != 3:
+        raise GitError(f"{ref}:{path} is not a regular file")
+    mode, kind, oid = fields
+    if kind != "blob" or not mode.startswith("100"):  # 120000: a link; 160000: a module
+        raise GitError(f"{ref}:{path} is not a regular file (a link or a submodule)")
+    code, size, err = _run(repo, ("cat-file", "-s", oid), timeout)
+    if code != 0 or not size.strip().isdigit():
+        raise GitError(f"git cat-file {ref}:{path}: {err.strip()[:200]}")
+    if int(size) > limit:
+        raise GitError(f"{ref}:{path} is larger than {limit} bytes")
+    code, data, err, cut = _run_capped(repo, ("cat-file", "blob", oid), timeout, None, limit + 1)
+    if cut:
+        raise GitError(f"{ref}:{path} is larger than {limit} bytes")
+    if code != 0:
+        raise GitError(f"git cat-file {ref}:{path}: {err.strip()[:200]}")
+    return data
+
+
 def common_dir(path: str | Path) -> Path:
     """The shared .git directory; a worktree's commits are written there."""
     return Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir"))
@@ -426,10 +503,15 @@ def _stop(proc: subprocess.Popen) -> None:
 
 
 def _run_capped(
-    repo: str | Path, args: tuple[str, ...], timeout: float, env: dict[str, str], cap: int
+    repo: str | Path,
+    args: tuple[str, ...],
+    timeout: float,
+    env: dict[str, str] | None,
+    cap: int,
 ) -> tuple[int | None, bytes, str, bool]:
     """Run git, reading its output as it comes and never more than `cap` bytes of it:
-    (exit code, None when stopped; stdout; stderr; cut). Reaching the cap counts as cut:
+    (exit code, None when stopped; stdout; stderr; cut). `env`: git's environment (None: this
+    process's). Reaching the cap counts as cut:
     git is stopped (its process group killed). Raises GitError when git does not end
     within `timeout` (it is stopped then too)."""
     proc = subprocess.Popen(

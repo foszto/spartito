@@ -6,6 +6,10 @@ other; its row is in the table `mcp_servers` (store.py).
 Spartito stores no secret. Every `env` and header value is exactly one `${VAR}` reference,
 whose value comes from the environment of the process that runs the turns; a literal value
 is refused, and so is `${VAR:-default}` (a default would be a literal). Arguments are literal.
+
+A project's own servers (origin `project`, `project_servers`) come from the pinned
+`.mcp.json` entries of its approved profile, never from a worktree's file, and pass the same
+checks; a name a server added in Spartito has is the added server's.
 """
 
 from __future__ import annotations
@@ -13,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -21,7 +25,12 @@ from .store import Store
 
 PREFIX = "mcp:"  # a server's capability name: mcp:<name>
 KIND = "mcp"  # capabilities.Capability.kind of a server's capability
-ORIGIN = "spartito"  # added in Spartito; the only origin so far
+ORIGIN = "spartito"  # added in Spartito
+PROJECT_ORIGIN = "project"  # a pinned entry of a project's approved profile (project_servers)
+PROJECT_FILE = ".mcp.json"  # where Claude Code's project servers are; the pins say the file
+# The keys of a `.mcp.json` entry Spartito passes on; an entry with another (`headersHelper`
+# runs a command, `oauth`, …) is not given, as `spartito mcp add` would not take it.
+PROJECT_KEYS = ("type", "command", "args", "env", "url", "headers")
 STDIO, HTTP = "stdio", "http"
 TRANSPORTS = (STDIO, HTTP)
 OWN_SERVER = "orch"  # Spartito's own MCP server, in every lead's turn
@@ -334,3 +343,90 @@ def last_statuses(record: Mapping[str, Any] | None) -> dict[str, str]:
         for name, status in found.items()
         if isinstance(name, str) and isinstance(status, str)
     }
+
+
+# -- a project's approved servers ----------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProjectServers:
+    """The servers of a project's approved profile a Claude turn gets (`given`, by name),
+    and those it does not, with why (`skipped`, name -> one line)."""
+
+    given: tuple[Server, ...] = ()
+    skipped: Mapping[str, str] = field(default_factory=dict)
+
+
+def _pinned_entry(pinned: Mapping[str, Any], name: str) -> tuple[Any, list[str]]:
+    """The content of the server's pinned `.mcp.json` entry (None: none), and the other
+    files that pinned an entry of that name."""
+    entries = pinned.get("entries") if isinstance(pinned, Mapping) else None
+    found, others = None, []
+    for key, pin in (entries or {}).items():
+        if not (isinstance(key, str) and key.startswith(PREFIX) and isinstance(pin, Mapping)):
+            continue
+        if pin.get("entry", key.rpartition(":")[2]) != name:
+            continue
+        if pin.get("path") == PROJECT_FILE and pin.get("table", "mcpServers") == "mcpServers":
+            found = pin.get("content")
+        else:
+            others.append(str(pin.get("path")))
+    return found, others
+
+
+def _project_server(name: str, entry: Any) -> Server:
+    """A pinned `.mcp.json` entry as a server, by `server()`'s checks. Raises ValueError."""
+    if not isinstance(entry, Mapping):
+        raise ValueError("its pinned entry is not an object")
+    extra = sorted(str(key) for key in entry if key not in PROJECT_KEYS)
+    if extra:
+        raise ValueError(f"its entry has keys Spartito does not pass on: {', '.join(extra)}")
+    transport = entry.get("type", STDIO if "command" in entry else None)
+    if transport == STDIO:
+        found = server(
+            name, command=entry.get("command"), args=entry.get("args") or (), env=entry.get("env")
+        )
+    elif transport == HTTP:
+        found = server(name, url=entry.get("url"), headers=entry.get("headers"))
+    else:
+        raise ValueError(f"transport {transport!r} is not supported (stdio or http)")
+    return Server(found.name, found.transport, found.definition, origin=PROJECT_ORIGIN)
+
+
+def project_servers(
+    names: Iterable[Any], pinned: Mapping[str, Any], taken: Iterable[str] = ()
+) -> ProjectServers:
+    """The servers a profile's `environment.mcp_servers` (`names`) gives, from the approval's
+    pins (`pinned`: profiles.Approval.pinned), never from a file. One is skipped when it has
+    no pinned `.mcp.json` entry (not found at approval, or only in another tool's file), when
+    its entry fails the checks of a server added in Spartito (a literal env or header value,
+    `${VAR:-default}`, a reserved name, …), or when its name, letter case aside, is one of
+    `taken` (the servers added in Spartito, which keep it) or of a project server before it."""
+    given: dict[str, Server] = {}
+    skipped: dict[str, str] = {}
+    added = {name.lower() for name in taken}
+    held = set(added)
+    for name in dict.fromkeys(n for n in names if isinstance(n, str)):
+        entry, others = _pinned_entry(pinned, name)
+        if entry is None:
+            skipped[name] = (
+                f"pinned only from {', '.join(others)}, not from {PROJECT_FILE}"
+                if others
+                else "not pinned by the approval (found in no file when it was approved)"
+            )
+            continue
+        try:
+            found = _project_server(name, entry)
+        except ValueError as exc:
+            skipped[name] = f"refused: {exc}"
+            continue
+        if name.lower() in held:
+            skipped[name] = (
+                "a server added in Spartito has this name and keeps it; rename one of them"
+                if name.lower() in added
+                else "another of the project's servers has this name"
+            )
+            continue
+        held.add(name.lower())
+        given[name] = found
+    return ProjectServers(tuple(given.values()), skipped)

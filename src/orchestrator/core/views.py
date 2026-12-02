@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from .. import capabilities, config, git, notify, settings
+from .. import bindings, capabilities, config, git, notify, settings
 from ..models import MESSAGE, Agent, Project, RunStatus, Usage
 from ..store import Store
 from ..timeline import AgentRuns
@@ -145,6 +145,9 @@ def view(
             "ended_at": shown.ended_at,
         },
     }
+    stored = bindings.Binding.from_json(agent.binding)
+    if stored is not None:  # a project-bound role: the definitions it was bound to
+        view["binding"] = stored.summary()
     if detail:
         view["compact_refusal"] = orch.compact_refusal(agent)
         ended = [r for r in runs if r.id in compactions and not r.status.active]
@@ -166,6 +169,8 @@ def view(
         meta = timeline.meta
         if shown:
             view["last_run"]["kind"] = meta[shown.id].kind if shown.id in meta else MESSAGE
+            if warning := orch.store.head_warning(shown.id):
+                view["last_run"]["warning"] = warning
             view["last_run"]["structured"] = shown.structured
             view["last_run"]["usage"] = run_usage(usage.get(shown.id))
             view["last_run"]["result_file"] = result_file(shown.id)

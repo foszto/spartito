@@ -16,11 +16,15 @@ NAMES = (
     *CAPABILITY_NAMES, "buildView", "buildDetails", "showDetails", "buildCacheInfo", "renderHeader",
     "renderWelcome", "renderQueue", "shownProvider", "contextText", "tokenText", "DETAILS_NAME", "DETAIL_GROUPS", "SUGGESTIONS",
     "detailNames", "detailShown", "activeDetailTab", "detailTabKey", "selectDetailTab", "syncDetailTabs",
-    "tabKeyMove", "detailAvailable",
+    "tabKeyMove", "detailAvailable", "loadProfile", "renderProfile", "discoverInto",
 )  # fmt: skip
 
 PRELUDE = r"""
 let lastEvent = 0, toolGroup = null, codeShown = null, detailsOpen = false, detailTab = 'capabilities';
+let profileProject = null;
+const PROFILE_REPLY = { status: { state: 'approved', file: { path: '~/src/my-app/.orch/project.toml', exists: true, errors: [] },
+  approval: { sha256: 'a'.repeat(64), approved_at: '2026-12-01T10:00:00', pins: { 'mcp:.mcp.json:docs-db': { path: '.mcp.json', sha256: 'b'.repeat(64) } }, unpinned: [] },
+  proposal: null }, drift: { approved: true, drift: [{ kind: 'pin', what: 'changed', key: 'mcp:.mcp.json:docs-db', detail: '.mcp.json' }] } };
 function stopAgent() {}
 const saved = [];
 store = (key, value) => saved.push([key, JSON.parse(JSON.stringify(value))]);
@@ -202,13 +206,20 @@ out({ before, opened, polled, rebuilt, closed: state0(), saved: saved.at(-1),
         "shown": ["capabilities"],
         "controls": "details",
         "name": "Settings & usage",
-        "groups": ["details-capabilities", "details-usage", "details-about", "details-changes"],
-        "tablist": ["tablist", ["tabpanel", "tabpanel", "tabpanel", "tabpanel"]],
+        "groups": [
+            "details-capabilities",
+            "details-usage",
+            "details-about",
+            "details-changes",
+            "details-profile",
+        ],
+        "tablist": ["tablist", ["tabpanel", "tabpanel", "tabpanel", "tabpanel", "tabpanel"]],
         "panels": [
             ["capabilities", "details-tab-capabilities"],
             ["usage", "details-tab-usage"],
             ["about", "details-tab-about"],
             ["changes", "details-tab-changes"],
+            ["profile", "details-tab-profile"],
         ],
     }
     assert result["opened"] == {
@@ -284,7 +295,13 @@ const other = key('Enter');
 out({ start, right, left, wrapLeft, home, end, wrapRight, other, stops: stops() });
 """
     )
-    assert result["start"] == [["true", 0], ["false", -1], ["false", -1], ["false", -1]]
+    assert result["start"] == [
+        ["true", 0],
+        ["false", -1],
+        ["false", -1],
+        ["false", -1],
+        ["false", -1],
+    ]
     assert result["right"] == ["usage", True]
     assert result["left"] == ["capabilities", True]
     assert result["wrapLeft"] == ["about", True]
@@ -292,7 +309,13 @@ out({ start, right, left, wrapLeft, home, end, wrapRight, other, stops: stops() 
     assert result["end"] == ["about", True]
     assert result["wrapRight"] == ["capabilities", True]
     assert result["other"] == ["capabilities", False]
-    assert result["stops"] == [["true", 0], ["false", -1], ["false", -1], ["false", -1]]
+    assert result["stops"] == [
+        ["true", 0],
+        ["false", -1],
+        ["false", -1],
+        ["false", -1],
+        ["false", -1],
+    ]
 
 
 def test_the_maestro_before_its_first_message_offers_only_its_capabilities() -> None:
@@ -338,3 +361,26 @@ out({ open, later, left: docListeners.size, again, after: docListeners.size, oth
         "after": 0,
         "other": False,
     }
+
+
+def test_a_leads_profile_tab_loads_its_projects_profile() -> None:
+    result = run_page(
+        """
+buildView(); renderHeader(agent());
+const worker = { profileTab: $('details-tab-profile').hidden, called: posted.length };
+replies.push(PROFILE_REPLY);
+renderHeader(agent({ id: 'lead-1', role: 'lead', branch: null }));
+const offered = !$('details-tab-profile').hidden;
+$('details-tab-profile').onclick();
+await new Promise(resolve => setTimeout(resolve, 0));
+renderHeader(agent({ id: 'lead-1', role: 'lead', branch: null, status: 'running' }));  // a poll
+await new Promise(resolve => setTimeout(resolve, 0));
+out({ worker, offered, called: posted.map(p => p.path), text: shownText($('profileBox')) });
+"""
+    )
+    assert result["worker"] == {"profileTab": True, "called": 0}
+    assert result["offered"] is True
+    assert result["called"] == ["/api/projects/my-app/profile"]  # once: a poll loads nothing
+    text = result["text"]
+    assert "Stateapproved" in text and "mcp:.mcp.json:docs-db (bbbbbbbbbbbb)" in text
+    assert "Driftpin mcp:.mcp.json:docs-db: changed (.mcp.json)" in text

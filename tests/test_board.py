@@ -194,6 +194,11 @@ def with_everything(orch: Orchestrator, project: str, title: str) -> int:
     row = dict.fromkeys(orch.store.BOARD_GIT_COLUMNS)
     row.update(item_id=item.id, branch="feat", base="main", ahead_in_base=0, merged=0)
     orch.store.save_board_git({**row, "checked_at": "2000"})
+    with orch.store.connection() as conn:  # what sync established (sources/mirror.py)
+        conn.execute(
+            "INSERT INTO board_mirror (item_id, applied, updated_at) VALUES (?, '{}', '2000')",
+            (item.id,),
+        )
     return item.id
 
 

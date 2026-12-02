@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..models import Agent, Event, Usage
-from . import kit
+from . import kit, scan
 from .base import Invocation, RunContext, brief, wired
 
 DEFAULT_SANDBOX = "workspace-write"
@@ -75,6 +75,9 @@ class CodexProvider:
     login_args = None  # not checked: no check known to be offline and free of prompts
     reports_cost = False
     role_prompt = "first_turn"
+    # `codex exec` selects no agent: a project definition's `developer_instructions` is the
+    # system prompt, placed as a role prompt is (bindings.py).
+    project_agents = "prompt"
     limits = (
         "reports no cost: budgets do not count its turns",
         "gets its role prompt and attribution only in the first turn",
@@ -136,6 +139,22 @@ class CodexProvider:
 
     def parse(self, line: str) -> list[Event]:
         return Stream().feed(line)
+
+    def discover(self, project_path: str | Path) -> scan.Inventory:
+        """Codex's conventions in a main checkout, read only (scan.py): agent definitions
+        (`.codex/agents/*.toml`, named by their `name`), skills (`.agents/skills`) and
+        AGENTS.md."""
+        root, found = Path(project_path), scan.Inventory()
+        for path in scan.listing(root, ".codex/agents", found, ".toml"):
+            data = scan.read_toml(root, path, found)
+            if data is None:
+                continue
+            name = data.get("name") if isinstance(data.get("name"), str) else None
+            found.add(scan.Item(scan.AGENT, (name or "").strip() or Path(path).stem, path,
+                                self.name, keys=sorted(data)))  # fmt: skip
+        scan.skills(root, ".agents/skills", self.name, found)
+        scan.rule(root, "AGENTS.md", self.name, found)
+        return found
 
     def attach_command(self, agent: Agent) -> list[str]:
         return ["codex", "resume", agent.session_id or ""]

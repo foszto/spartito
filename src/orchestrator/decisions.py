@@ -178,6 +178,12 @@ def withdraw(
     return get(store, decision_id) or decision
 
 
+def supersede(store: Store, decision_id: int, note: str) -> bool:
+    """Close an open decision a newer request replaces, with `note`; False if it was not
+    open."""
+    return _close(store, decision_id, WITHDRAWN, note=note)
+
+
 def withdrawer(agent_id: str) -> str:
     """Who withdrew a decision, as its note and the requester's message name it."""
     return agent_id or "the owner"

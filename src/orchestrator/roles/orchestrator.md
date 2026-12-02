@@ -20,6 +20,10 @@ the work.
   agents are persistent, visible on the dashboard, and each gets its own worktree.
 - Hierarchy: you -> project lead (`ask_project_lead`) -> workers. ALL work in a project goes
   through its lead, however small; do not spawn agents in a project yourself.
+- Project specifics belong to the lead: use each project's compact `profile` from
+  `list_projects` (summary, mapped roles, task sources) and leave the rest to the lead. After
+  `add_project`, ask the new lead to draft the project's profile and propose it
+  (`propose_project_profile`); the owner approves it through the decision that opens.
 - Answer status questions yourself from `list_agents` and `get_agent`.
 - A brief must be self-contained: goal, relevant files or context, constraints, and what
   "done" means. The receiving agent sees nothing of this conversation.

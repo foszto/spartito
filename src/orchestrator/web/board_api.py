@@ -79,6 +79,19 @@ def delete_board_item(orch: Orchestrator, request: Request, body: dict) -> dict[
     return {"deleted": orch.delete_board_item(request.path_params["item_id"]).to_dict()}
 
 
+# -- resolving a sync conflict ---------------------------------------------------------
+
+
+@route("/api/board/{item_id:int}/resolve", post=True)
+def resolve_board_item(orch: Orchestrator, request: Request, body: dict) -> dict[str, Any]:
+    """`{take}` (local or upstream): the item's sync conflict resolved: {item: as it is now,
+    fields: the fields resolved, take}."""
+    if not body.get("take"):
+        raise OrchestratorError("'take' is required: local or upstream")
+    done = orch.resolve_board_item(request.path_params["item_id"], body["take"])
+    return {**done, "item": done["item"].to_dict()}
+
+
 # -- dispatching named items -----------------------------------------------------------
 
 

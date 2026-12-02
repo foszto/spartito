@@ -17,6 +17,8 @@ lists as `#12`. *Project lead* or *lead* is the agent with role `lead` of a proj
 |---|---|
 | `spartito project add/list/rm` | register, list and unregister projects |
 | `spartito project provider <project> <provider>` | the provider of a project's new agents |
+| `spartito project discover <project>` | what the repository defines for coding agents: agent definitions, skills, commands, rules files, MCP servers, task files |
+| `spartito project profile <project>` | the project profile `.orch/project.toml`: show, `lint`, `approve`, `revoke`, `drift` |
 | `spartito providers` | which provider CLIs (Claude Code, Codex, OpenCode) this machine can run |
 | `spartito capabilities` | capabilities such as Claude in Chrome: list, `on`/`off`/`inherit` per level, `show` an agent's |
 | `spartito mcp` | MCP servers added in Spartito: list, `show`, `add`, `remove`, `on`/`off`/`inherit` per level |
@@ -27,7 +29,7 @@ lists as `#12`. *Project lead* or *lead* is the agent with role `lead` of a proj
 | `spartito service install/uninstall/status/logs` | dashboard as a background service |
 | `spartito notices` | how the recent desktop notifications were shown, and why |
 | `spartito ask <project> "…"` | message the project lead (creates it; `--provider` for a new one) |
-| `spartito spawn -p <project> "…"` | start an agent (`-r` role, `-n` name, `--provider`, `--after`, `--share`, `--base`, `--capabilities`) |
+| `spartito spawn -p <project> "…"` | start an agent (`-r` role, `-n` name, `--provider`, `--after`, `--share`, `--base`, `--branch`, `--capabilities`) |
 | `spartito send <agent> "…"` | follow-up message, queued if the agent is busy |
 | `spartito ps` | tree of projects and agents: state, model/effort, context, tokens, cost |
 | `spartito status <agent>` | one agent: last result, queue, context, capabilities, commits and changes |
@@ -40,6 +42,7 @@ lists as `#12`. *Project lead* or *lead* is the agent with role `lead` of a proj
 | `spartito compact <agent>` | compact its conversation |
 | `spartito archive`, `spartito restore`, `spartito rm` | archive, bring back, delete for good |
 | `spartito board …`, `spartito decisions`, `spartito decide` | task board and decisions |
+| `spartito source credential set/rm/list` | credentials of issue-tracker task sources, bound to a host; the secret in the keychain |
 | `spartito config …` | settings |
 | `spartito cost` | spend of the recorded turns per project, day, agent, model or role |
 | `spartito budget …` | budgets: list, set, remove |
@@ -60,6 +63,12 @@ spartito project add [PATH] [--name NAME] [--provider claude|codex]
 spartito project provider PROJECT PROVIDER
 spartito project list
 spartito project rm NAME [--yes|-y]
+spartito project discover NAME [--json]
+spartito project profile NAME [--json]
+spartito project profile lint NAME
+spartito project profile approve NAME [--yes|-y]
+spartito project profile revoke NAME
+spartito project profile drift NAME [--json]
 ```
 
 - `add` registers the git repository containing `PATH` (default: the current directory). The
@@ -75,7 +84,7 @@ spartito project rm NAME [--yes|-y]
   `spartito model AGENT --provider` moves one
   ([providers.md](providers.md#a-projects-default-provider)).
 - `rm` unregisters a project: its settings, its budget, its board items (with their history
-  and links) and all its decisions, open and closed, are deleted. The repository and its
+  and links), all its decisions, open and closed, and its profile approvals are deleted. The repository and its
   branches are not touched. It is refused while the project has agents that are not archived
   (`spartito archive` them), or archived agents with commits not merged into the base branch
   or uncommitted changes (merge or commit the work, or delete them with `spartito rm`); the
@@ -91,6 +100,62 @@ spartito project rm NAME [--yes|-y]
   in the total and in `spartito cost`, under the project's name. A project registered again
   under the same name counts it in a budget of period `total`, not in a `day` or `month`
   budget (that spend has no date).
+- `discover` lists what the project's main checkout defines for coding agents, by each
+  provider's conventions: Claude Code's `.claude/agents/*.md`, `.claude/commands/**/*.md`,
+  `.claude/skills/*/SKILL.md`, `CLAUDE.md`, the servers of `.mcp.json` and whether
+  `.claude/settings.json` has hooks; Codex's `.codex/agents/*.toml`, `.agents/skills/*/SKILL.md`
+  and `AGENTS.md`; OpenCode's `.opencode/agent/*.md`, `.opencode/command/*.md`, and the
+  `agent`, `command` and `mcp` entries of `opencode.json`. It adds the Markdown files of the
+  root, `docs/`, `doc/`, `tasks/` and `.github/` that have a table (candidate task files, with
+  each table's heading and columns), the base branch and the recent branches. Each item is
+  marked tracked (committed on the base branch, so present in worktrees) or `checkout only`.
+  It reads files only and runs nothing from the repository; it shows names, paths,
+  frontmatter keys and table headers, not contents. Reading is bounded: a file over 256 KB,
+  any path that leads out of the repository through a link (a linked `.claude` folder as
+  much as a linked file) and entries past the first 200 of a directory are skipped, each with
+  a note; a link that stays inside the repository is read. `--json` shows everything.
+- `profile` works with the project profile, `.orch/project.toml` in the project's main
+  checkout ([configuration.md](configuration.md#project-profile)). It has no effect on agents
+  yet: it is read, checked, approved and shown.
+  - `profile NAME` (or `profile show NAME`) shows its state: `none` (no file, no approval),
+    `unapproved` (a file nobody approved), `proposed` (a lead or the orchestrator proposed one
+    and it waits for your decision), `approved` (the file is the approved one),
+    `drift` (the file changed, is gone or has errors since the approval: the approved copy
+    applies) or `reapprove` (keys unknown when it was approved are known now; they wait for
+    another approval, the rest applies). Then the file and its sha256, the approval, keys
+    this version does not know, and the summary, mapped roles, sources and MCP servers of
+    what applies. A proposal waiting for a decision is shown with every grant in full: each
+    MCP server entry and each mapped agent definition it would pin. `--json` shows
+    everything.
+  - `profile lint NAME` checks the file: TOML syntax, types, values, known source kinds,
+    relative paths inside the repository. Date and time values are refused. Keys this
+    version does not know are reported, not refused. It exits with 1 on errors.
+  - `profile approve NAME` shows what it approves and asks first (`--yes` skips it). It keeps
+    a copy, the hash of the profile's canonical form (formatting and comments do not count),
+    and the keys this version knows, and **pins** the hash and content of each MCP server the
+    profile names and each agent definition its roles map (an entry or definition not found
+    is listed as not pinned). Only the latest approval counts: it revokes the one before, and
+    putting back an older approved text does not revive that one. Approving the same file
+    again takes the pins anew.
+  - `profile revoke NAME` drops the approval without approving another.
+  - `profile drift NAME` reports how the project differs from its approval: the file changed,
+    gone or invalid; a pinned MCP server entry or agent definition changed or vanished, or one
+    not found at approval that exists now; agent definitions, skills, commands or MCP servers
+    new since the approval; a task source's file, table or columns gone. Formatting does not
+    count: definitions and entries are compared in their canonical forms
+    ([the design](project-environments-design.md#approval)). `profile approve` again accepts
+    what changed. A lead's turn starts with a cheap form of this check (the file and the
+    pins, within one second); a drift it has not seen before opens one decision and is
+    logged in the turn.
+  - A proposal (the MCP tool `propose_project_profile`, [agents.md](agents.md#mcp-tools))
+    is a decision with three options: `approve and commit` records the approval and asks the
+    proposer to have a worker commit the file through the project's pull request flow (the
+    approved copy applies meanwhile); `approve, keep private` writes the file into the main
+    checkout untracked and approves it, both or neither (refused when the file is tracked,
+    `.orch` or the file is a link, `.orch` is not a folder or the file is a directory); you
+    keep it out of git (`.gitignore` or `.git/info/exclude`); `reject`, or any other answer, rejects it and
+    reaches the proposer as written. An approval is refused when an MCP server entry or agent
+    definition changed after the proposal was made.
 
 ### Providers
 
@@ -258,6 +323,7 @@ Details: [desktop.md](desktop.md).
 spartito spawn TASK -p PROJECT [-n NAME] [-r ROLE] [--provider P] [--model M] [--effort E]
            [--worktree|--no-worktree] [--share AGENT] [--base REF_OR_AGENT]
            [--after AGENT_OR_RUN ...] [--permission MODE] [--capabilities LIST]
+           [--branch NAME]
 spartito ask PROJECT MESSAGE [--provider P]
 spartito send AGENT MESSAGE [--after AGENT_OR_RUN ...]
 ```
@@ -277,6 +343,12 @@ spartito send AGENT MESSAGE [--after AGENT_OR_RUN ...]
   capabilities, comma-separated: `"chrome"` turns one on, `"-chrome"` off
   ([capabilities.md](capabilities.md#turning-them-on-and-off)); one its provider does not
   support is kept, skipped in its turns, and `spawn` prints a `note: …` line about it.
+  `--branch` creates the agent's worktree on that new branch instead of `orch/<agent-id>`
+  (for the project's naming convention); it must be a valid branch name that does not exist
+  yet, is not under `orch/` and is no other agent's; all three compared without letter case.
+  A role the project's approved profile maps runs the project's own agent definition
+  ([configuration.md](configuration.md#project-bound-roles)); when it cannot on the agent's
+  provider, `spawn` prints a `note: …` line saying what applies instead.
 - `ask` sends a message to the project's lead, creating it on first use. `--provider` is the
   lead's provider when this message creates it (default: as for `spawn`); an existing lead
   keeps its own, and `ask` prints a `note: …` line about it, as for a fallback.
@@ -400,6 +472,8 @@ spartito board dispatch -p PROJECT
 spartito board dispatch ITEM_ID...
 spartito board show ITEM_ID
 spartito board link ITEM_ID DECISION_ID [--remove]
+spartito board sync [PROJECT] [-p PROJECT]
+spartito board resolve ITEM_ID --take local|upstream
 
 spartito decisions [--all|-a]
 spartito decide DECISION_ID ANSWER
@@ -412,8 +486,35 @@ item for good, with its history and decision links, after a question (`--yes` sk
 created a project's lead on a fallback provider
 ([providers.md](providers.md#how-a-provider-is-chosen)). `--live`, `show`, `link` and
 dispatching named items:
-[board.md](board.md#command-line-mcp-and-api). See [agents.md](agents.md#task-board) and
+[board.md](board.md#command-line-mcp-and-api). `board sync` syncs the board with the task
+sources of a project's approved profile (every project with sources when none is named):
+with the dashboard server running it asks the server; otherwise it syncs here, each project
+in a child process stopped after 60 seconds. `spartito board` shows when each source last
+fetched, and each item's external id, sync conflict and whether it was removed upstream.
+`board resolve` settles an item's sync conflict: `local` keeps the board's values until
+upstream changes again, `upstream` writes what the sources say
+([board.md](board.md#task-sources)). See [agents.md](agents.md#task-board) and
 [agents.md](agents.md#decisions).
+
+### Task-source credentials
+
+```sh
+spartito source credential set NAME --kind KIND --url URL [--auth bearer|basic] [--env VAR]
+spartito source credential rm NAME
+spartito source credential list [--json]
+```
+
+`set` stores the credential a profile's `credential = "NAME"` names, bound to the kind and to
+the host of `--url` (https only). The secret is read from stdin, or from a prompt that does
+not echo it, and goes into the keychain (macOS `security`, Linux `secret-tool`); `--env VAR`
+stores only the reference `${VAR}`, read from the syncing process's environment. `--auth
+basic` takes `user:token`, `bearer` (the default) a token. The kind is a registered tracker
+adapter's ([board.md](board.md#writing-a-tracker-adapter)).
+Setting a credential again restarts a source its host refused. `rm` deletes it and its
+keychain item; `list` shows name, kind, host, auth, storage and the sources bound to it,
+never a secret. The secret is not in an agent's environment, but any process of your user,
+agents included, can read the keychain item: use a read-only token. All three are the owner's: refused in an agent's turn and in `spartito chat`
+([board.md](board.md#issue-trackers)).
 
 ### Settings and roles
 

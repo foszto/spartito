@@ -16,7 +16,7 @@ from typing import Any
 from .. import memory_guard
 from ..loadout import Loadout
 from ..models import Agent, Event, Usage
-from . import kit
+from . import kit, scan
 from .base import (
     NOTIFICATION_RESULT,
     Invocation,
@@ -303,6 +303,10 @@ class ClaudeProvider:
     login_args = None  # not checked: no check known to be offline and free of prompts
     reports_cost = True
     role_prompt = "every_turn"
+    # An inline `--agents` definition wins over a same-named .claude/agents file, and
+    # `--tools`, `--strict-mcp-config` and `--append-system-prompt` hold with `--agent`
+    # (verified with Claude Code 2.1.333; docs/project-environments-design.md, §5).
+    project_agents = "inline"
     limits: tuple[str, ...] = ()
     # Facts about the CLI as data of the provider (base.Provider's optional facts): its
     # attribution, what a change of model or effort does to the prompt cache, its config
@@ -346,6 +350,11 @@ class ClaudeProvider:
             argv += ["--effort", ctx.effort]
         extra_argv, extra_env = wired(ctx.wirings)
         argv += extra_argv
+        if ctx.project_agent:
+            name = ctx.project_agent["name"]
+            if ctx.project_agent.get("definition") is not None:
+                argv += ["--agents", json.dumps({name: ctx.project_agent["definition"]})]
+            argv += ["--agent", name]
         if ctx.system_prompt:
             argv += ["--append-system-prompt", ctx.system_prompt]
         servers = kit.turn_servers(ctx)
@@ -385,6 +394,26 @@ class ClaudeProvider:
 
     def parse(self, line: str) -> list[Event]:
         return Stream().feed(line)
+
+    def discover(self, project_path: str | Path) -> scan.Inventory:
+        """Claude Code's conventions in a main checkout, read only (scan.py): agent
+        definitions, slash commands, skills, CLAUDE.md, the servers of `.mcp.json` and
+        whether `.claude/settings.json` has hooks."""
+        root, found = Path(project_path), scan.Inventory()
+        scan.markdown_dir(root, ".claude/agents", scan.AGENT, self.name, found,
+                          named_by_frontmatter=True)  # fmt: skip
+        scan.markdown_dir(root, ".claude/commands", scan.COMMAND, self.name, found,
+                          depth=scan.MAX_WALK_DEPTH, command_names=True)  # fmt: skip
+        scan.skills(root, ".claude/skills", self.name, found)
+        scan.rule(root, "CLAUDE.md", self.name, found)
+        scan.entries(root, ".mcp.json", "mcpServers", scan.MCP_SERVER, self.name, found)
+        settings = scan.read_json(root, ".claude/settings.json", found)
+        if isinstance(settings, dict) and settings.get("hooks"):
+            hooks = settings["hooks"]
+            keys = sorted(hooks) if isinstance(hooks, dict) else []
+            found.add(scan.Item(scan.HOOKS, "hooks", ".claude/settings.json", self.name,
+                                keys=keys))  # fmt: skip
+        return found
 
     def attach_command(self, agent: Agent) -> list[str]:
         return ["claude", "--resume", agent.session_id or ""]

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator import board, decisions
+from orchestrator import board, decisions, profiles
 from orchestrator import store as store_module
 from orchestrator.models import Agent, Project, RunStatus, Usage
 from orchestrator.service import Orchestrator
@@ -75,7 +75,9 @@ def test_an_old_database_gets_usage_without_changing_the_existing_tables(old_db:
     # Processes still running the old code build Run(**row) from SELECT *. Agents are read
     # with from_row since before the first release, which ignores a column it does not know.
     assert columns(old_db, "runs") == OLD_RUN_COLUMNS
-    assert columns(old_db, "agents") == [*agent_columns, "provider_sessions", "capabilities"]
+    assert columns(old_db, "agents") == [
+        *agent_columns, "provider_sessions", "capabilities", "binding",
+    ]  # fmt: skip
 
 
 def test_an_old_database_has_no_session_kept_and_keeps_them_from_now_on(old_db: Path) -> None:
@@ -256,8 +258,10 @@ def test_a_master_era_database_gets_every_new_table_and_column(tmp_path: Path) -
     assert {"auto", "stopping"} <= set(columns(path, "run_meta"))
     assert "first_context_tokens" in columns(path, "run_usage")
     assert "provider_sessions" in columns(path, "agents")
-    assert columns(path, "agents")[-1] == columns(path, "run_meta")[-1] == "capabilities"
+    assert columns(path, "agents")[-1] == "binding"
+    assert columns(path, "run_meta")[-1] == "capabilities"
     assert store.get_agent("a-1").capabilities is None and store.meta(1).capabilities is None
+    assert store.get_agent("a-1").binding is None
     assert store.provider_sessions("a-1") == {}
     assert store.meta(1).auto == 0  # an old manual compaction stays manual
     assert store.meta(1).stopping == 0
@@ -286,7 +290,7 @@ def test_an_old_database_gets_the_mcp_servers_table(old_db: Path) -> None:
         "name", "origin", "transport", "definition", "reaches", "tools", "pin",
         "created_at", "updated_at",
     ]  # fmt: skip
-    assert columns(old_db, "agents")[-1] == "capabilities"  # nothing else changed for it
+    assert columns(old_db, "agents")[-1] == "binding"  # nothing else changed for it
     Store(old_db)  # opening it again keeps the row
     assert [row["name"] for row in Store(old_db).mcp_servers()] == ["docs-db"]
     assert "mcp_servers" in known_schema()
@@ -320,3 +324,92 @@ def test_code_from_before_the_table_keeps_working_on_a_new_database(
     assert old.get_settings("") == {"capabilities": {"mcp:docs-db": True}}
     assert [row["name"] for row in new.mcp_servers()] == ["docs-db"]
     assert check_database(path) == ["mcp_servers"]  # what older code would call unknown
+
+
+def test_an_old_database_gets_the_project_profiles_table(old_db: Path) -> None:
+    tables = {row[0] for row in sqlite3.connect(old_db).execute("SELECT name FROM sqlite_master")}
+    assert "project_profiles" not in tables
+
+    store = Store(old_db)
+
+    assert profiles.latest(store, "p") is None
+    file = profiles.parse("version = 1\nsummary = 'An app.'\n")
+    approval = profiles.approve(store, "p", file)
+    assert (approval.pins, approval.decision_id, approval.state) == ("{}", None, "approved")
+    assert columns(old_db, "project_profiles") == [
+        "id", "project", "state", "content", "sha256", "text", "pins", "known_keys", "version",
+        "created_at", "approved_at", "revoked_at", "decision_id", "drift_seen",
+    ]  # fmt: skip
+    Store(old_db)  # opening it again keeps the row
+    assert profiles.latest(Store(old_db), "p").sha256 == file.sha256
+    assert "project_profiles" in known_schema()
+
+
+def test_a_phase_one_profiles_table_gets_drift_seen(tmp_path: Path) -> None:
+    """A project_profiles table from before PROFILES_ADDED gains its columns; its rows and
+    the code that wrote them keep working."""
+    path = tmp_path / "phase1.db"
+    Store(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP TABLE project_profiles")
+        conn.execute(
+            "CREATE TABLE project_profiles (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT"
+            " NOT NULL, state TEXT NOT NULL, content TEXT NOT NULL, sha256 TEXT NOT NULL, text"
+            " TEXT, pins TEXT NOT NULL DEFAULT '{}', known_keys TEXT NOT NULL DEFAULT '[]',"
+            " version TEXT, created_at TEXT NOT NULL, approved_at TEXT, revoked_at TEXT,"
+            " decision_id INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO project_profiles (project, state, content, sha256, created_at)"
+            " VALUES ('p', 'approved', '{}', 'abc', 'now')"
+        )
+    store = Store(path)
+    assert columns(path, "project_profiles")[-1] == "drift_seen"
+    approval = profiles.latest(store, "p")
+    assert approval is not None and approval.seen == set() and approval.pinned == {}
+
+
+def test_a_phase_five_task_sources_table_gets_refused(tmp_path: Path) -> None:
+    """A task_sources table from before TASK_SOURCES_ADDED gains `refused`, its rows kept;
+    the credential tables are added beside it."""
+    path = tmp_path / "phase5.db"
+    Store(path)
+    with sqlite3.connect(path) as conn:
+        for table in ("task_sources", "source_credentials", "credential_bindings"):
+            conn.execute(f"DROP TABLE {table}")
+        conn.execute(
+            "CREATE TABLE task_sources (project TEXT NOT NULL, source TEXT NOT NULL, kind TEXT"
+            " NOT NULL, config_sha256 TEXT, requested_at TEXT, last_run_at TEXT, last_ok_at"
+            " TEXT, error TEXT, failures INTEGER NOT NULL DEFAULT 0, next_at TEXT, report TEXT,"
+            " PRIMARY KEY (project, source))"
+        )
+        conn.execute("INSERT INTO task_sources (project, source, kind) VALUES ('p', 's', 'k')")
+    store = Store(path)
+    assert columns(path, "task_sources")[-1] == "refused"
+    assert {"source_credentials", "credential_bindings", "source_fetches"} <= set(known_schema())
+    with store.connection() as conn:
+        row = conn.execute("SELECT * FROM task_sources").fetchone()
+    assert (row["source"], row["refused"]) == ("s", None)
+
+
+def test_code_from_before_the_profiles_keeps_working_on_a_new_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Older code opens a database with the table and works as before; it removes a project
+    without its profile rows, which the next add_project of that name deletes."""
+    path = tmp_path / "new.db"
+    new = Store(path)
+    new.add_project(Project("p", "/repo", "main", "claude"))
+    profiles.approve(new, "p", profiles.parse("version = 1\n"))
+    start = store_module.SCHEMA.index("-- Approvals of project profiles")
+    end = store_module.SCHEMA.index("ON project_profiles(project, state);", start) + 37
+    with monkeypatch.context() as older:  # only this patch ends with the block
+        older.setattr(
+            store_module, "SCHEMA", store_module.SCHEMA[:start] + store_module.SCHEMA[end:]
+        )
+        old = Store(path)
+        old.delete_project("p")
+        assert old.list_projects() == []
+        # What older code would call unknown.
+        assert check_database(path) == ["project_profiles"]
+    assert profiles.latest(Store(path), "p") is not None  # left behind by the older code

@@ -10,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 
+import faketracker
 import pytest
 from fakeprovider import FakeProvider
 from home_guard import (  # noqa: F401  (no test reaches a real home: its hooks and fixture)
@@ -20,10 +21,14 @@ from home_guard import (  # noqa: F401  (no test reaches a real home: its hooks 
     pytest_unconfigure,
 )
 
-from orchestrator import providers
+from orchestrator import providers, sources
 from orchestrator.core import availability, views
 from orchestrator.providers import claude, codex, locate, opencode
 from orchestrator.service import Orchestrator
+
+# No tracker adapter ships in the package: the suite's issue tracker is a plugin, registered
+# for every test the way ORCH_SOURCES="issue-tracker:example=faketracker:Adapter" would.
+sources._load_plugins(faketracker.SPEC)
 
 
 @pytest.fixture(autouse=True)
@@ -447,9 +452,11 @@ def no_real_provider_clis(monkeypatch: pytest.MonkeyPatch, fake_provider_clis: P
 
 @pytest.fixture
 def orch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Orchestrator:
-    """An orchestrator with an isolated home; runners load the fake provider via env."""
+    """An orchestrator with an isolated home; runners load the fake provider and the fake
+    tracker via env."""
     monkeypatch.setenv("ORCH_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("ORCH_PROVIDERS", "fake=fakeprovider:FakeProvider")
+    monkeypatch.setenv(sources.PLUGINS_ENV, faketracker.SPEC)  # the tracker plugin too
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parent))
     monkeypatch.setitem(providers.PROVIDERS, "fake", FakeProvider())
     monkeypatch.setattr(views, "WAIT_POLL_SECONDS", 0.1)

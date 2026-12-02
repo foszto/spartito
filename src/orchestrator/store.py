@@ -68,7 +68,10 @@ CREATE TABLE IF NOT EXISTS agents (
     provider_sessions TEXT,
     -- The agent's own capabilities (capabilities.py) as a JSON object {"<name>": true|false};
     -- NULL: none (and in rows of older code).
-    capabilities TEXT
+    capabilities TEXT,
+    -- A project-bound role's binding (bindings.py) as JSON, fixed at creation; NULL: a
+    -- Spartito role (and in rows of older code).
+    binding TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (
     scope TEXT PRIMARY KEY,  -- '' is global, otherwise a project name
@@ -338,9 +341,125 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+-- Approvals of project profiles, .orch/project.toml (profiles.py). Only a project's latest
+-- row in state 'approved' counts; approving revokes the earlier ones (state 'revoked',
+-- revoked_at). content: the profile's canonical form (JSON), sha256 its hash; text: the file
+-- as approved; pins: JSON (discovery.py), '{}' when none were recorded; known_keys: JSON
+-- list of the key paths the approving version understood, version that version. A proposal
+-- (propose_project_profile) is a row in state 'proposed' with its decision in decision_id,
+-- later 'approved', 'rejected' or 'superseded'; NULL for an approval on the command line.
+-- A table of its own, unknown to older code; no foreign keys (removing a
+-- project deletes its rows, and add_project those an older version left).
+CREATE TABLE IF NOT EXISTS project_profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    state TEXT NOT NULL,
+    content TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    text TEXT,
+    pins TEXT NOT NULL DEFAULT '{}',
+    known_keys TEXT NOT NULL DEFAULT '[]',
+    version TEXT,
+    created_at TEXT NOT NULL,
+    approved_at TEXT,
+    revoked_at TEXT,
+    decision_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS project_profiles_project ON project_profiles(project, state);
+-- The task sources of a project's profile (sources/, core/task_sync.py), one row per project
+-- and source name: config_sha256 the source's table as last synced (a change makes it due);
+-- requested_at: a sync asked for (sync_board, `board sync`), cleared when one runs;
+-- last_run_at, last_ok_at: the last sync and the last that stored a fetch; error: why the
+-- last failed (NULL: it did not); failures: in a row, for the backoff; next_at: when it is
+-- due; report: JSON of the last fetch ({"tasks", "unmapped": [statuses]}). A table of its
+-- own, unknown to older code; removing a project deletes its rows, add_project leftovers.
+CREATE TABLE IF NOT EXISTS task_sources (
+    project TEXT NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    config_sha256 TEXT,
+    requested_at TEXT,
+    last_run_at TEXT,
+    last_ok_at TEXT,
+    error TEXT,
+    failures INTEGER NOT NULL DEFAULT 0,
+    next_at TEXT,
+    report TEXT,
+    PRIMARY KEY (project, source)
+);
+-- What each source last said about a task (sources/mirror.py): one row per project, source
+-- and external id; item_id: the board item it is linked to (NULL: not imported, its state
+-- counts nowhere). A row whose item is gone is a tombstone: the owner deleted it, and it is
+-- not imported again. Not deleted with the item (board.ITEM_TABLES); a deletion by sync
+-- deletes the rows too. gone_at: the source no longer has it (NULL: it has).
+CREATE TABLE IF NOT EXISTS board_external (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    item_id INTEGER,
+    url TEXT,
+    title TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    seen_at TEXT NOT NULL,
+    gone_at TEXT,
+    UNIQUE (project, source, external_id)
+);
+CREATE INDEX IF NOT EXISTS board_external_item ON board_external(item_id);
+-- A synced item's mirror state (sources/mirror.py), deleted with the item (board.ITEM_TABLES):
+-- applied, JSON {title, description, state} as sync last established them; conflict, JSON
+-- {field: {"local": …, "upstream": …}} where both sides changed (NULL: none).
+CREATE TABLE IF NOT EXISTS board_mirror (
+    item_id INTEGER PRIMARY KEY,
+    applied TEXT NOT NULL DEFAULT '{}',
+    conflict TEXT,
+    updated_at TEXT NOT NULL
+);
+-- Credentials of task sources (sources/credentials.py), one row per name: the adapter kind
+-- and the host it may be sent to, auth ('bearer' or 'basic'), storage ('keychain': the
+-- secret is in the OS keychain; 'env': reference, a ${VAR} read at fetch time). Never the
+-- secret. Not deleted with a project: a credential is the user's. A table of its own,
+-- unknown to older code.
+CREATE TABLE IF NOT EXISTS source_credentials (
+    name TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    host TEXT NOT NULL,
+    storage TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    reference TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+-- A project's source bound to a credential by the approval of its profile (approval_id, a
+-- project_profiles row), with the kind and host it was approved for. Deleted with the
+-- project; the credential stays.
+CREATE TABLE IF NOT EXISTS credential_bindings (
+    project TEXT NOT NULL,
+    source TEXT NOT NULL,
+    credential TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    host TEXT NOT NULL,
+    approval_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project, source)
+);
+-- Fetches shared within one round of syncs (core/task_sync.py): key, the sha256 of (kind,
+-- host, credential, query); tick, the round; tasks, the fetch as JSON. Rows of older rounds
+-- are deleted as new ones are written.
+CREATE TABLE IF NOT EXISTS source_fetches (
+    key TEXT NOT NULL,
+    tick TEXT NOT NULL,
+    tasks TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (key, tick)
+);
 """
 
 ANYONE = object()  # withdraw_queued/replace_queued: whoever queued the run
+# The start of the info event that a turn left its worktree on another branch than its
+# agent's (runner.check_head); head_warning reads it back for the parent.
+HEAD_WARNING = "branch warning:"
 
 # run_meta columns added after its first version (run_id, agent_id, kind, sender, notify).
 RUN_META_ADDED = (
@@ -355,15 +474,27 @@ RUN_META_ADDED = (
     ("capabilities", "TEXT"),
 )
 # agents columns added after its first version, in the order of SCHEMA's CREATE TABLE (a
-# rebuild copies the rows with SELECT *): effort, provider_sessions (Store.move_provider) and
-# capabilities (Store.set_agent_capabilities).
-AGENTS_ADDED = (("effort", "TEXT"), ("provider_sessions", "TEXT"), ("capabilities", "TEXT"))
+# rebuild copies the rows with SELECT *): effort, provider_sessions (Store.move_provider),
+# capabilities (Store.set_agent_capabilities) and binding (bindings.py).
+AGENTS_ADDED = (
+    ("effort", "TEXT"),
+    ("provider_sessions", "TEXT"),
+    ("capabilities", "TEXT"),
+    ("binding", "TEXT"),
+)
 # notices columns added after its first version (desktop.py). route: whom the notice is left
 # to ('window', 'helper', 'page', 'banner', 'waiting'; 'osascript' or 'linux' when shown at
 # once, 'quiet' when the environment says nothing is shown; both claimed at once; NULL:
 # recorded by older code, anyone may take it); claimed_by: '<role>:<pid>' of the
 # claimer (NULL: older code). Older code inserts and claims with named columns, unaffected.
 NOTICES_ADDED = (("route", "TEXT"), ("claimed_by", "TEXT"))
+# project_profiles columns added after its first version (profiles.py, discovery.py).
+# drift_seen: JSON list of the drift an approval was last found in and its decision raised
+# for (NULL: none recorded yet), so that each new drift raises one decision.
+PROFILES_ADDED = (("drift_seen", "TEXT"),)
+# task_sources columns added after phase 5: refused, JSON {credential, stamp, decision_id}
+# of a 401 or 403 (the source waits until the credential changes).
+TASK_SOURCES_ADDED = (("refused", "TEXT"),)
 # run_usage columns added after its first version.
 RUN_USAGE_ADDED = (
     ("session_id", "TEXT"),
@@ -416,8 +547,12 @@ def known_schema() -> dict[str, set[str]]:
     try:
         conn.executescript(SCHEMA)
         added = (("run_meta", RUN_META_ADDED), ("run_usage", RUN_USAGE_ADDED))
-        for table, columns in (*added, ("notices", NOTICES_ADDED), ("agents", AGENTS_ADDED)):
+        tables = (("notices", NOTICES_ADDED), ("agents", AGENTS_ADDED))
+        later = (("project_profiles", PROFILES_ADDED), ("task_sources", TASK_SOURCES_ADDED))
+        for table, columns in (*added, *tables, *later):
             present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if not present:  # not in this SCHEMA (a test standing in for older code)
+                continue
             for name, ddl in columns:
                 if name not in present:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
@@ -601,8 +736,12 @@ class Store:
                 ("agents", AGENTS_ADDED),
                 ("run_usage", RUN_USAGE_ADDED),
                 ("notices", NOTICES_ADDED),
+                ("project_profiles", PROFILES_ADDED),
+                ("task_sources", TASK_SOURCES_ADDED),
             ):
                 present = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                if not present:  # not in this SCHEMA (a test standing in for older code)
+                    continue
                 for name, ddl in added:
                     if name in present:
                         continue
@@ -844,8 +983,8 @@ class Store:
         with self._conn() as conn:
             conn.execute(
                 "INSERT INTO agents (id, project, parent_id, name, role, provider, model, cwd,"
-                " branch, base_ref, session_id, permission, created_at, effort, capabilities)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " branch, base_ref, session_id, permission, created_at, effort, capabilities,"
+                " binding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     agent.id,
                     agent.project,
@@ -862,6 +1001,7 @@ class Store:
                     agent.created_at,
                     agent.effort,
                     agent.capabilities,
+                    agent.binding,
                 ),
             )
         return agent
@@ -1985,6 +2125,17 @@ class Store:
                 "INSERT INTO events (run_id, agent_id, ts, kind, text) VALUES (?, ?, ?, ?, ?)",
                 (run_id, agent_id, now(), kind, text),
             )
+
+    def head_warning(self, run_id: int) -> str | None:
+        """The warning that the run left its worktree on another branch than its agent's
+        (runner.check_head), None when there is none."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT text FROM events WHERE run_id = ? AND kind = 'info' AND text LIKE ?"
+                " ORDER BY id DESC LIMIT 1",
+                (run_id, HEAD_WARNING + "%"),
+            ).fetchone()
+        return row["text"] if row else None
 
     def get_event(self, event_id: int) -> Event | None:
         with self._conn() as conn:

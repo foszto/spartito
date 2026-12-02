@@ -8,7 +8,7 @@ import contextlib
 from pathlib import Path
 from typing import Any
 
-from . import app_open, board, decisions, desktop, git, providers
+from . import app_open, board, decisions, desktop, git, profiles, providers
 from .core import (
     access,
     availability,
@@ -21,13 +21,16 @@ from .core import (
     launcher,
     lifecycle,
     reads,
+    task_sync,
     upgrade,
     views,
 )
 from .core import archive as archiving
 from .core import code_view as code_views
+from .core import credentials as source_credentials
 from .core import mcp as mcp_entries
 from .core import notices as notice_reads
+from .core import profiles as project_profiles
 from .core import setup as agent_setup
 from .core import state as state_backups
 from .core.dispatch import ORCHESTRATOR_ID as ORCHESTRATOR_ID  # old import path
@@ -42,6 +45,7 @@ from .errors import ConfirmAgents as ConfirmAgents  # for the interfaces
 from .errors import NeedsConfirmation as NeedsConfirmation  # old import path
 from .errors import OrchestratorError
 from .models import Agent, Project, Run
+from .sources import mirror
 from .store import Store
 from .timeline import agent_state as agent_state  # old import path
 from .timeline import compaction_left as compaction_left  # old import path
@@ -79,7 +83,10 @@ class Orchestrator:
         except availability.NoneUsable:  # registering needs no CLI; its agents do
             chosen = next(iter(providers.PROVIDERS))
         project = Project(name, str(root), git.current_branch(root), chosen)
-        return self.store.add_project(project)
+        with task_sync.project_lock(name):  # no sync of an older registration still writing
+            profiles.delete_project(self.store, name)  # rows an older version's removal left
+            mirror.delete_project(self.store, name)  # task sources, link rows and tombstones
+            return self.store.add_project(project)
 
     def project_note(self, project: Project) -> str | None:
         """What a person should know about a project right after registering it."""
@@ -123,6 +130,18 @@ class Orchestrator:
         return project
 
     remove_project = archiving.remove_project  # with its archived agents and its board
+
+    # -- the project profile, .orch/project.toml (core/profiles.py) -------
+
+    profile_status = project_profiles.profile_status
+    profile_summary = project_profiles.profile_summary
+    effective_profile = project_profiles.effective_profile
+    lint_profile = project_profiles.lint_profile
+    approve_profile = project_profiles.approve_profile
+    revoke_profile = project_profiles.revoke_profile
+    discover_project = project_profiles.discover_project
+    profile_drift = project_profiles.profile_drift
+    propose_profile = project_profiles.propose_profile
 
     # -- agents -----------------------------------------------------------
 
@@ -240,7 +259,11 @@ class Orchestrator:
 
     def answer_decision(self, decision_id: int, answer: Any) -> dict[str, Any]:
         """Answer an open decision (an option number picks that option); the answer goes
-        to the agent as a user message."""
+        to the agent as a user message. The decision of a profile proposal approves or
+        rejects it as well (core/profiles.answer_proposal)."""
+        handled = project_profiles.answer_proposal(self, decision_id, answer)
+        if handled is not None:
+            return handled
         try:
             decision, run_id = decisions.answer(
                 self.store, decision_id, answer, lambda agent_id, text: self.send(agent_id, text).id
@@ -343,6 +366,61 @@ class Orchestrator:
 
     board_sync = boards.board_sync  # the throttled git pass; a merged item moves to done
     board_live = boards.board_live  # the items' agent and branch state, from the database
+    board_links = boards.board_links  # the items' task-source links, conflicts, gone
+
+    # -- task sources (sources/, core/task_sync.py) ------------------------
+
+    def request_sync(self, project: str | None = None) -> dict[str, Any]:
+        """Ask for a sync of one project's task sources (None: every project with some):
+        {requested: [names], server: whether a dashboard server runs to do it}."""
+        return task_sync.request(self, project)
+
+    def sync_now(self, project: str | None = None) -> list[dict[str, Any]]:
+        """Sync now, each project in a child process killed at the deadline (the command's
+        way when no server runs)."""
+        return task_sync.run_now(self, project)
+
+    def resolve_board_item(
+        self, item_id: int, take: str, actor: board.Actor | None = None
+    ) -> dict[str, Any]:
+        """Resolve an item's sync conflict: `local` keeps its values until upstream changes
+        again, `upstream` writes what the sources say. {item, fields, take}."""
+        return task_sync.resolve(self, item_id, take, actor)
+
+    def source_ages(self, project: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        """Each project's sources with the age and state of their data."""
+        return mirror.ages(self.store, None if project is None else [self.project(project).name])
+
+    # -- task-source credentials (core/credentials.py) -------------------------
+
+    def source_credentials(self) -> list[dict[str, Any]]:
+        """Every credential (name, kind, host, auth, storage, used_by), never a secret."""
+        return source_credentials.listing(self)
+
+    def set_source_credential(
+        self,
+        name: str,
+        kind: str,
+        url: str,
+        auth: str = "bearer",
+        secret: str | None = None,
+        env: str | None = None,
+    ) -> dict[str, Any]:
+        """Store a credential: the secret in the keychain, or with `env` a ${VAR} reference."""
+        return source_credentials.put(self, name, kind, url, auth, secret=secret, env=env)
+
+    def remove_source_credential(self, name: str) -> dict[str, Any]:
+        """Delete a credential and its keychain item; its bindings stay."""
+        return source_credentials.remove(self, name)
+
+    @staticmethod
+    def source_credential_kinds() -> list[str]:
+        return source_credentials.kinds()
+
+    @staticmethod
+    def sync_timer() -> task_sync.Timer:
+        """The dashboard server's timer that starts due syncs (not started yet)."""
+        return task_sync.Timer(Orchestrator)
 
     # -- the supported harnesses and their availability (core/availability.py)
 

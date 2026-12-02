@@ -19,6 +19,10 @@ project's own files ([Overrides](configuration.md#overrides-loadouttoml)).
 Each MCP server is a [capability](capabilities.md) of its own, named `mcp:<name>`. You turn it
 on and off at the same levels as `chrome`: globally, per project, per role and per agent.
 
+A project with an approved [profile](configuration.md#project-profile) can also give its
+agents the servers of its `.mcp.json` it names, as pinned at approval: its lead and its
+project-bound roles, on Claude ([Project servers](#project-servers)).
+
 - [What works today](#what-works-today)
 - [Design of the later phases](#design-of-the-later-phases)
   - [The model](#the-model)
@@ -207,6 +211,46 @@ agent with `opencode does not support it`; the setting stays. An OpenCode lead s
 The agent's log line `capabilities for this turn: …` and `spartito capabilities show AGENT`
 name the servers like any other capability.
 
+### Project servers
+
+A project's profile names servers of its `.mcp.json` in `[environment] mcp_servers`
+([the design](project-environments-design.md#7-the-project-bound-worker)). Approving the
+profile pins each entry's JSON; from then on a Claude turn with the loadout's `mcp = project`
+gets those servers, written **from the pins**, never from the `.mcp.json` of the checkout or
+of its worktree: a changed entry waits for a new approval (it is drift). `mcp = project` is
+the loadout of the project's lead and of its [project-bound roles](configuration.md#project-bound-roles);
+from a project's own files (`.orch/loadout.toml`, `.orch/roles/`) it counts only under an
+approved profile, and runs as `strict` without one.
+
+- **The same file.** They go into the turn's private MCP configuration file (mode `0600`)
+  with the servers added in Spartito and the lead's `orch` server, exactly as
+  [above](#what-the-agents-turn-gets). `--strict-mcp-config` stays, and so do the checks of
+  their `${VAR}`s before the turn and the statuses recorded after it; the turn's log line
+  names them as `mcp:<name>`, like added servers.
+- **The checks of `spartito mcp add`.** A pinned entry is given only when `spartito mcp add`
+  would take it: a stdio entry (`command`, `args`, `env`) or an `http` one (`url`,
+  `headers`); every `env` and header value one `${VAR}`; no `${VAR:-default}`; no literal
+  query value; a name other than that of the `orch` server and those Claude Code keeps. An entry with any other key
+  (`headersHelper`, `oauth`, …) or transport (`sse`) is not given.
+- **Names.** A server added in Spartito keeps its name: a project server of the same name,
+  letter case aside, is not given, whether the added one is on for the turn or not. Rename
+  one of them.
+- **What is not given is noted.** Each server the profile names that the turn does not get is
+  a line in the turn's log, `project MCP server <name> not given: <why>`: not pinned (found in
+  no file at approval), pinned only from another tool's file (`opencode.json`), refused by the
+  checks, its name taken, or a `${VAR}` that is a task source's credential (such a variable is
+  kept out of every turn, see [The variables](#the-variables)).
+- **The profile that applies.** In drift the approved copy and its pins apply. While the
+  approval waits for a new one (`reapprove`) no project server is given, with a note; without
+  an approval none is, with a note.
+- **Other providers.** Codex and OpenCode agents get no project server yet (phase 8 of the
+  design): the turn's log notes that the project's servers are skipped on that provider.
+
+The approval says what it grants: the decision's recommendation, `spartito project profile
+show`, `spartito project profile approve` and the Profile tab state that an approved server
+runs with the agent's rights, and that the code a stdio server's command runs from the
+repository (`node scripts/server.js`) is not pinned.
+
 ### The variables
 
 A turn's CLI gets the environment of the process that queued the turn, and a `${VAR}` must be
@@ -225,6 +269,10 @@ does not reach the turns it starts, nor the turns those agents start, and they l
 server out with the note `DOCS_DB_URL is not set`. Variables named `ORCH_…` are kept, but
 they are written into the service's unit file, which other users of the machine can read:
 keep secrets out of them. A way to give the service such variables is not built yet.
+
+A variable a task source's credential uses (`spartito source credential set … --env VAR`) is
+taken out of every turn's environment, so a server that references the same `${VAR}` loses it;
+`set` warns when one does ([board.md](board.md#issue-trackers)). Give each its own variable.
 
 What works today:
 
@@ -256,8 +304,9 @@ What works today:
 
 ### Limits of phase 1
 
-- Only servers added in Spartito. Your own Claude Code servers, plugin servers and claude.ai
-  connectors are not listed and cannot be given to agents (phases 2 and 9).
+- Only servers added in Spartito and a profiled project's approved servers
+  ([Project servers](#project-servers)). Your own Claude Code servers, plugin servers and
+  claude.ai connectors are not listed and cannot be given to agents (phases 2 and 9).
 - No status check of its own: `LAST STATUS` comes from agents' turns only (phase 2).
 - No tool list or token cost per server (phase 3), and no per-server tool allowlist: an agent
   that has a server gets all its tools (phase 5).

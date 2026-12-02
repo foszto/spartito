@@ -26,6 +26,12 @@ undoes its own patches (`monkeypatch.undo()`) cannot remove them:
    fixture's teardown), and once all its fixtures are torn down (a change of os.environ
    that no fixture restores); the last also puts the session's home back. The checks after
    the body and after the teardown run also when these raise, and add to their failure.
+
+The real keychain (keychain.py, the secrets of task-source credentials) is guarded the same
+way: the session sets ORCH_KEYCHAIN=off and ORCH_KEYCHAIN_REFUSE in os.environ, which every
+child inherits (keychain.run_tool refuses to run `security` or `secret-tool` while it is
+set), and replaces keychain.run_tool in this process with one that always raises, outside
+`monkeypatch`. A test that needs a keychain uses a fake (keychain.use).
 """
 
 from __future__ import annotations
@@ -39,6 +45,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator import config as orch_config
+from orchestrator import keychain as orch_keychain
 
 # The real homes, os.pathsep-separated: set by the first pytest process of a run, inherited
 # by its xdist workers and by every child of a test (a nested pytest adds its own ORCH_HOME).
@@ -54,6 +61,14 @@ INTERRUPTIONS = (KeyboardInterrupt, SystemExit, GeneratorExit)
 
 class RealHomeError(RuntimeError):
     """A test resolved a real Spartito home."""
+
+
+class RealKeychainError(RuntimeError):
+    """A test reached the real keychain."""
+
+
+def refuse_keychain(args, stdin=None):
+    raise RealKeychainError(f"a test tried to run {args[0]!r}: the real keychain is refused")
 
 
 class HomeGuardFailure(Exception):
@@ -135,6 +150,9 @@ def pytest_configure(config: pytest.Config) -> None:
     ALLOWED[:] = [session_home]
     os.environ["ORCH_HOME"] = str(session_home)
     orch_config.home = guarded(orch_config.home)
+    os.environ[orch_keychain.BACKEND_ENV] = "off"
+    os.environ[orch_keychain.REFUSE_ENV] = "1"
+    orch_keychain.run_tool = refuse_keychain
     atexit.register(shutil.rmtree, session_home, ignore_errors=True)  # a late thread's leftovers
 
 

@@ -54,3 +54,13 @@ def test_every_hook_in_app_js_works_without_board_js() -> None:
 
     assert len(hooks) >= 2
     assert all("window.BoardView &&" in line or "if (window.BoardView)" in line for line in hooks)
+
+
+def test_board_js_builds_task_source_text_without_html() -> None:
+    """External ids, statuses, conflict values and source errors come from a task file or a
+    tracker: board.js sets them as text, never as HTML, and links only http(s) urls."""
+    source = (STATIC / "board.js").read_text()
+    assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write", source)
+    assert "/api/board/${item.id}/resolve" in source
+    assert "rel = 'noopener noreferrer'" in source
+    assert r"/^https?:\/\/[^\s]+$/i" in source

@@ -302,6 +302,21 @@ def remove_project(orch: Orchestrator, request: Request, body: dict) -> dict[str
         return {"confirm": str(exc), "agents": exc.agents}
 
 
+def project_profile(orch: Orchestrator, request: Request, body: dict) -> dict[str, Any]:
+    """The project's profile for the lead's Profile tab, read only: its state, the file,
+    the approval with its pins, a waiting proposal with its grants, and the drift."""
+    name = request.path_params["name"]
+    return {
+        "status": orch.profile_status(name).to_dict(),
+        "drift": orch.profile_drift(name).to_dict(),
+    }
+
+
+def project_discover(orch: Orchestrator, request: Request, body: dict) -> dict[str, Any]:
+    """What the project's main checkout defines (project discover), read only."""
+    return orch.discover_project(request.path_params["name"]).to_dict()
+
+
 def spawn_agent(orch: Orchestrator, request: Request, body: dict) -> dict[str, Any]:
     agent, run = orch.spawn(
         required(body, "project"),
@@ -577,6 +592,8 @@ app = Starlette(
         Route("/api/projects/{name}/lead", api(message_lead), methods=["POST"]),
         Route("/api/projects/{name}/provider", api(set_project_provider), methods=["POST"]),
         Route("/api/projects/{name}/archive", api(archive_safe), methods=["POST"]),
+        Route("/api/projects/{name}/profile", api(project_profile)),
+        Route("/api/projects/{name}/discover", api(project_discover)),
         Route("/api/orchestrator", api(message_orchestrator), methods=["POST"]),
         Route("/api/settings", api(save_settings), methods=["POST"]),
         Route("/api/capabilities", api(list_capabilities)),

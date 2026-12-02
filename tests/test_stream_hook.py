@@ -185,6 +185,7 @@ def test_the_built_in_providers_pass_on_the_variables_of_before() -> None:
             "CLAUDE_CONFIG_DIR",
             "ORCH_PROVIDERS",
             capabilities.PLUGINS_ENV,
+            "ORCH_SOURCES",
             "PYTHONPATH",
         )
     )

@@ -58,6 +58,9 @@ GLOBAL_SCOPE = ""  # settings.GLOBAL (settings imports this module)
 ON, OFF, SKIPPED = "on", "off", "skipped"
 # The levels, in the order they are applied (a later one wins).
 DEFAULT, GLOBAL, PROJECT, ROLE, AGENT = "default", "global", "project", "role", "agent"
+# Not a level: the source of a turn's item for a server of the project's approved profile
+# (`mcp = project`, runner.with_project_servers), which no level turns on or off.
+PROFILE = "profile"
 UNKNOWN, UNAVAILABLE, AVAILABLE = "unknown", "unavailable", "available"
 NOT_REGISTERED = "not registered here"
 BUILTIN_KIND, MCP_KIND = "builtin", mcp_servers.KIND  # Capability.kind

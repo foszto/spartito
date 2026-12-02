@@ -13,6 +13,7 @@ from typing import Protocol
 
 from .. import config
 from ..models import NOTIFICATION, Agent, Run, RunStatus
+from ..sources import credentials
 from ..store import Store
 
 
@@ -39,6 +40,8 @@ def launch(store: Store, run: Run) -> None:
     the `launch` of processes without the facade)."""
     log = open(config.logs_dir() / f"run-{run.id}.runner.log", "w")  # noqa: SIM115
     env = {**os.environ, "ORCH_HOME": str(config.home())}
+    for name in credentials.env_names(store):  # a task source's secret is no turn's
+        env.pop(name, None)
     proc = subprocess.Popen(
         [sys.executable, "-m", "orchestrator.runner", str(run.id)],
         stdin=subprocess.DEVNULL,

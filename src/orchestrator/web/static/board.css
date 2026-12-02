@@ -148,3 +148,16 @@ button.chip { border: 0; font: inherit; font-size: 12px; cursor: pointer; }
 .bv-unlink { height: 24px; padding: 0 8px; font-size: 12px; }
 .bv-link-row { display: flex; gap: 8px; align-items: center; }
 .bv-link-row select.input { flex: 1; min-width: 0; height: 32px; padding: 0 8px; }
+
+/* task sources: the external id, a sync conflict, "removed upstream"; the header's sync state */
+.bv-ext { color: var(--muted); text-decoration: none; font-size: 11.5px; }
+a.bv-ext:hover { color: var(--accent); text-decoration: underline; }
+.bv-conflict { color: var(--waiting); background: color-mix(in srgb, var(--waiting) 14%, transparent); }
+.bv-conflict:hover { background: color-mix(in srgb, var(--waiting) 24%, transparent); }
+.bv-gone { color: var(--muted); text-decoration: line-through; text-decoration-thickness: 1px; }
+.bv-sources { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 2px; color: var(--faint); font-size: 12px; }
+.bv-source { overflow-wrap: anywhere; }
+.bv-source.error { color: var(--failed); }
+.bv-external { order: -2; }
+.bv-external h4 { margin: 6px 0; font-size: 13px; }
+.bv-menu-item:disabled { white-space: normal; max-width: 420px; }

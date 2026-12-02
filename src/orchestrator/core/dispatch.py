@@ -9,7 +9,7 @@ import uuid
 from dataclasses import replace
 from typing import Any, Protocol
 
-from .. import config, providers, roles, settings
+from .. import bindings, config, git, providers, roles, settings
 from ..errors import OrchestratorError
 from ..models import COMPACT, MESSAGE, NOTIFICATION, NOTIFY_MODES, Agent, Project, Run, RunStatus
 from ..store import ANYONE, Store
@@ -42,6 +42,7 @@ class Facade(Protocol):
         permission: str | None = None,
         capabilities: dict[str, bool] | None = None,
         granter: Agent | None = None,
+        branch: str | None = None,
     ) -> Agent: ...
 
     def send(
@@ -76,6 +77,10 @@ class Facade(Protocol):
 
 
 LEAD_ROLE = "lead"
+SCHEMA_IGNORED = (
+    "output_schema ignored: a project-bound worker answers in prose (its final message is"
+    " the result)"
+)
 ORCHESTRATOR_ID = "orchestrator"
 WITHDRAWN_PREVIEW_CHARS = 80  # of a withdrawn message, in the agent's info event
 
@@ -86,6 +91,39 @@ _first_run_notes: dict[str, str] = {}
 
 def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:32] or "agent"
+
+
+RESERVED_PREFIX = "orch/"
+
+
+def check_branch(orch: Facade, project: Project, branch: str) -> None:
+    """A branch an agent's worktree may be created on: a valid, new branch name, not under
+    `orch/` (Spartito's own) and not another agent's. Compared without case, as on a
+    case-insensitive filesystem `ORCH/x` is a file under refs/heads/orch/ and `Feature/a`
+    the ref of `feature/a`. Raises OrchestratorError."""
+    folded = branch.casefold()
+    reserved = RESERVED_PREFIX.casefold()
+    if not git.valid_branch(branch) or folded.startswith(reserved) or folded == reserved[:-1]:
+        raise OrchestratorError(
+            f"branch {branch!r} is not allowed: a valid branch name, not under {RESERVED_PREFIX}"
+            " (in any case)"
+        )
+    try:
+        git.git(project.path, "check-ref-format", "--branch", branch)
+    except git.GitError:
+        raise OrchestratorError(f"branch {branch!r} is not a valid branch name") from None
+    if git.branch_exists(project.path, branch):
+        raise OrchestratorError(f"branch {branch!r} exists already; name a new one")
+    listed = git.git(project.path, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+    for existing in listed.split():
+        if existing.casefold() == folded:
+            raise OrchestratorError(
+                f"branch {branch!r} differs only in case from the existing {existing!r};"
+                " name a new one"
+            )
+    for agent in orch.store.list_agents(project.name):
+        if agent.branch is not None and agent.branch.casefold() == folded:
+            raise OrchestratorError(f"branch {branch!r} belongs to another agent ({agent.branch})")
 
 
 def create_agent(
@@ -104,15 +142,23 @@ def create_agent(
     permission: str | None = None,
     capabilities: dict[str, bool] | None = None,
     granter: Agent | None = None,
+    branch: str | None = None,
 ) -> Agent:
     """Register an agent. Its worktree is created lazily, when its first run starts.
 
     `capabilities`: the agent's own setting ({name: bool}), given by `granter` (the agent
     that starts it; None: the owner), checked as grants.granted does; one its provider does
-    not support is kept, and `provider_note` says so."""
+    not support is kept, and `provider_note` says so.
+
+    A role the project's approved profile maps (bindings.py) binds the agent to the
+    project's own definition for its provider, stored on it (`binding`) so that a later
+    profile change does not reach it; without one the role's `missing` rule decides (the
+    Spartito role with a note, another provider's prompt, or a refusal).
+
+    `branch`: the worktree's branch instead of `orch/<agent id>` (check_branch)."""
     project = orch.project(project_name)
     try:
-        role_def = roles.load(role, project.path)
+        role_def = bindings.load_role(role, project.path)
     except KeyError as exc:
         raise OrchestratorError(str(exc.args[0])) from None
     choice = availability.choose(
@@ -131,17 +177,45 @@ def create_agent(
     if effort and effort not in providers.get(provider_name).efforts:
         allowed = ", ".join(providers.get(provider_name).efforts)
         raise OrchestratorError(f"{provider_name} has no effort '{effort}' (use: {allowed})")
+    binding, binding_note = None, None
+    if role_def.binding is not None:
+        takes = getattr(providers.get(provider_name), "project_agents", None)
+        own_definition = role_def.binding.definitions.get(provider_name)
+        if takes == bindings.WORKTREE and own_definition is not None:
+            # The worktree does not exist yet: its file is checked at each turn
+            # (roles.for_agent).
+            chosen = bindings.Choice(own_definition, takes)
+        else:
+            try:
+                chosen = bindings.choose(role_def.binding, provider_name, takes)
+            except bindings.Refused as exc:
+                raise OrchestratorError(str(exc)) from None
+        binding_note = chosen.note
+        if chosen.definition is None:  # `builtin`: the Spartito role, as without a profile
+            try:
+                role_def = roles.load(role, project.path)
+            except KeyError:
+                raise OrchestratorError(
+                    f"{chosen.note}, but there is no Spartito role '{role}'"
+                ) from None
+        else:
+            binding = role_def.binding
     if parent_id:
         orch.agent(parent_id)
     draft = Agent(id="", project=project.name, name="", role=role, provider=provider_name, cwd="")
     own = grants.granted(orch, draft, capabilities or {}, granter)
 
     agent_id = f"{slug(name or role)}-{uuid.uuid4().hex[:4]}"
-    branch = base_ref = None
+    own_worktree = not share_with and (role_def.worktree if worktree is None else worktree)
+    if branch is not None:
+        if not own_worktree:
+            raise OrchestratorError("`branch` needs a worktree of the agent's own")
+        check_branch(orch, project, branch)
+    base_ref = None
     if share_with:
         cwd = orch.agent(share_with).cwd
-    elif role_def.worktree if worktree is None else worktree:
-        branch = f"orch/{agent_id}"
+    elif own_worktree:
+        branch = branch or f"orch/{agent_id}"
         base_agent = orch.store.get_agent(base) if base else None
         base_ref = (base_agent.branch if base_agent else base) or project.base_branch
         cwd = str(config.worktrees_dir(project.name) / agent_id)
@@ -162,9 +236,10 @@ def create_agent(
             base_ref=base_ref,
             permission=permission,
             capabilities=json.dumps(own) if own else None,
+            binding=binding.to_json() if binding else None,
         )
     )
-    agent = _noted(agent, choice.note)
+    agent = _noted(agent, "; ".join(filter(None, (choice.note, binding_note))) or None)
     if unsupported := grants.unsupported_note(provider_name, own, orch.store):  # the runner too
         agent.provider_note = "; ".join(filter(None, (agent.provider_note, unsupported)))
     return agent
@@ -202,7 +277,11 @@ def send(
     """
     agent = orch.agent(agent_id)
     orch._check_notify(notify)
-    if output_schema is None and role_schema:
+    ignored = None
+    if agent.binding is not None:  # a project-bound worker answers in prose
+        ignored = SCHEMA_IGNORED if output_schema is not None else None
+        output_schema = None
+    elif output_schema is None and role_schema:
         project = orch.store.get_project(agent.project) if agent.project else None
         output_schema = orch.role_schema(agent.role, project.path if project else None)
     depends_on = orch._resolve_after(after)
@@ -220,6 +299,8 @@ def send(
     )
     if note := _first_run_notes.pop(agent.id, None):
         orch.store.add_event(run.id, agent.id, "info", note)
+    if ignored:
+        orch.store.add_event(run.id, agent.id, "info", ignored)
     orch._launch(run)
     return run
 
@@ -240,20 +321,31 @@ def spawn(orch: Facade, project_name: str, task: str, **options: Any) -> tuple[A
     sender = options.pop("sender", None)
     notify_mode = options.pop("notify", "each")
     orch._check_notify(notify_mode)
+    explicit = output_schema is not None
     if options.pop("role_schema", False) and output_schema is None:
-        # Resolved before the agent exists, so a broken schema leaves no agent behind.
+        # Resolved before the agent exists, so a broken schema leaves no agent behind. The
+        # Spartito role's: a mapped role without a definition for the agent's provider may
+        # fall back to it.
         path = orch.project(project_name).path
         output_schema = orch.role_schema(options.get("role") or "worker", path)
     agent = orch.create_agent(project_name, **options)
+    if agent.binding is not None:
+        if explicit:
+            agent.provider_note = "; ".join(filter(None, (agent.provider_note, SCHEMA_IGNORED)))
+        output_schema = None
     return agent, orch.send(agent.id, task, after, output_schema, sender=sender, notify=notify_mode)
 
 
 def role_schema(role: str, project_path: str | None) -> dict[str, Any] | None:
     """The role's default output schema for agent-to-agent handoff (None: free text)."""
     try:
-        return roles.output_schema(roles.load(role, project_path), project_path)
+        spartito = roles.load(role, project_path)
     except KeyError as exc:
+        if project_path and bindings.mapping(project_path, role) is not None:
+            return None  # a slot only the project's profile defines: prose
         raise OrchestratorError(str(exc.args[0])) from None
+    try:
+        return roles.output_schema(spartito, project_path)
     except roles.SchemaError as exc:
         raise OrchestratorError(str(exc)) from None
 

@@ -315,6 +315,134 @@
     box.append(section);
   });
 
+  // -- task sources: the external id, a sync conflict and its resolve choice, "removed
+  // upstream" on the cards; each source's sync state in the header ----------------------
+  // From the item's `external` ([{source, id, url, status, gone}]), `conflict` ({field:
+  // {local, upstream}} or null) and `gone`, and the view's `sources` ({project: [source]}).
+  // Every text here comes from outside (a task file, a tracker): set as text, never as HTML.
+
+  const SOURCE_FIELDS = { title: 'Title', description: 'Description', state: 'State' };
+  const webUrl = url => (typeof url === 'string' && /^https?:\/\/[^\s]+$/i.test(url) ? url : null);
+  const clipTo = (text, limit) => (text.length > limit ? `${text.slice(0, limit - 1)}…` : text);
+  const fieldValue = (field, value) => (value === null || value === undefined || value === '' ? '—'
+    : field === 'state' ? LABEL[value] || String(value) : `“${clipTo(String(value), 80)}”`);
+  // "in 4 min" for a time to come, as `ago` says it for one past.
+  function until(ts) {
+    const minutes = Math.ceil((new Date(ts) - Date.now()) / 60000);
+    if (minutes <= 0) return 'now';
+    return minutes < 60 ? `in ${minutes} min` : `in ${Math.round(minutes / 60)} h`;
+  }
+
+  // The item's external ids, one per id: a link when a source gave an http(s) url.
+  function externalIds(item) {
+    const seen = new Map();
+    for (const link of item.external || []) {
+      const url = webUrl(link.url), had = seen.get(link.id);
+      if (!had || (!had.url && url)) seen.set(link.id, { id: link.id, url, sources: [...(had ? had.sources : []), link.source] });
+      else had.sources.push(link.source);
+    }
+    return [...seen.values()].map(found => {
+      const node = found.url ? el('a', 'chip mono bv-ext', found.id) : el('span', 'chip mono bv-ext', found.id);
+      if (found.url) { node.href = found.url; node.target = '_blank'; node.rel = 'noopener noreferrer'; node.dataset.part = 'external'; }
+      node.title = `${found.id} from ${found.sources.join(', ')}${found.url ? ` · open ${found.url}` : ''}`;
+      return node;
+    });
+  }
+
+  async function resolve(item, take) {
+    let done;
+    try { done = await call(`/api/board/${item.id}/resolve`, { take }); }
+    catch (error) { toast(error.message, true); return; }
+    toast(`#${item.id}: ${done.fields.join(', ')} ${take === 'local' ? 'kept as on the board' : 'taken from upstream'}`);
+    ui.focus = item.id; ui.pending = true;
+    await load();
+  }
+  // The resolve choice: each conflicted field with both values, then the two ways out.
+  function choices(item) {
+    const lines = Object.entries(item.conflict || {}).map(([field, pair]) => [
+      `${SOURCE_FIELDS[field] || field}: board ${fieldValue(field, pair.local)} · upstream ${fieldValue(field, pair.upstream)}`,
+      () => {}, true]);
+    return [...lines,
+      ['Keep the board’s (until upstream changes again)', () => resolve(item, 'local')],
+      ['Take upstream’s', () => resolve(item, 'upstream')]];
+  }
+
+  hooks.card.push((node, item) => {
+    if (!(item.external || []).length) return;
+    const marks = el('div', 'bv-meta bv-sources-meta');
+    marks.append(...externalIds(item));
+    if (item.conflict) {
+      const fields = Object.keys(item.conflict).map(field => SOURCE_FIELDS[field] || field).join(', ');
+      const conflict = el('button', 'chip bv-conflict', 'conflict');
+      conflict.type = 'button'; conflict.dataset.part = 'conflict';
+      conflict.title = `${fields}: changed on the board and upstream · choose which to keep`;
+      conflict.setAttribute('aria-haspopup', 'menu'); conflict.setAttribute('aria-expanded', 'false');
+      conflict.onclick = event => { event.stopPropagation(); menu(conflict, item, choices(item)); };
+      marks.append(conflict);
+    }
+    if (item.gone) {
+      const gone = el('span', 'chip bv-gone', 'removed upstream');
+      gone.title = 'No task source lists it any more';
+      marks.append(gone);
+    }
+    node.querySelector('.bv-title').after(marks);
+  });
+
+  hooks.detail.push((box, item) => {
+    if (!(item.external || []).length) return;
+    const section = el('section', 'bv-external');
+    section.append(el('h4', '', 'Task sources'));
+    for (const link of item.external) {
+      const row = el('p', 'bv-live-row'), url = webUrl(link.url);
+      const id = url ? el('a', 'mono', link.id) : el('span', 'mono', link.id);
+      if (url) { id.href = url; id.target = '_blank'; id.rel = 'noopener noreferrer'; }
+      row.append(el('span', 'bv-live-key', link.source), id, el('span', 'bv-status', link.status || '—'));
+      if (link.gone) row.append(el('span', 'chip bv-gone', `removed upstream ${ago(link.gone)}`));
+      section.append(row);
+    }
+    if (item.conflict) {
+      section.append(el('h4', '', 'Sync conflict'));
+      for (const [field, pair] of Object.entries(item.conflict)) {
+        const row = el('p', 'bv-live-row');
+        row.append(el('span', 'bv-live-key', SOURCE_FIELDS[field] || field),
+          el('span', '', `board ${fieldValue(field, pair.local)}`), el('span', 'bv-status', `upstream ${fieldValue(field, pair.upstream)}`));
+        section.append(row);
+      }
+      const row = el('div', 'bv-link-row');
+      const local = button('', '', 'Keep the board’s', () => resolve(item, 'local'), 'Keep the board’s values until upstream changes again');
+      const upstream = button('', '', 'Take upstream’s', () => resolve(item, 'upstream'), 'Write what the task sources say');
+      local.dataset.key = 'resolve-local'; upstream.dataset.key = 'resolve-upstream';
+      row.append(local, upstream);
+      section.append(row);
+    }
+    box.append(section);
+  });
+
+  function sourceState(project, source) {
+    const node = el('span', `bv-source${source.error ? ' error' : ''}`);
+    const parts = [`${project ? `${project}/` : ''}${source.name}: ${source.last_ok_at ? `synced ${ago(source.last_ok_at)}` : 'never synced'}`];
+    if (source.error) parts.push(`error: ${clipTo(source.error, 80)}`);
+    if (source.next_at) parts.push(`next ${until(source.next_at)}`);
+    if ((source.unmapped || []).length) parts.push(`unmapped: ${clipTo(source.unmapped.join(', '), 60)}`);
+    node.textContent = parts.join(' · ');
+    const titled = [source.last_ok_at && `Last good sync ${new Date(source.last_ok_at).toLocaleString()}`,
+      source.error && `Error: ${source.error}`, source.next_at && `Next sync ${new Date(source.next_at).toLocaleString()}`,
+      (source.unmapped || []).length && `Statuses without a board state: ${source.unmapped.join(', ')}`];
+    node.title = titled.filter(Boolean).join('\n');
+    return node;
+  }
+  hooks.head.push(root => {
+    const box = el('div', 'bv-sources');
+    box.hidden = true;
+    root.querySelector('.bv-sub').after(box);
+  });
+  hooks.paint.push(() => {
+    const box = ui.root.querySelector('.bv-sources'), all = ui.data.sources || {};
+    const shown = Object.entries(all).filter(([project]) => !ui.project || project === ui.project);
+    box.replaceChildren(...shown.flatMap(([project, list]) => list.map(source => sourceState(ui.project ? '' : project, source))));
+    box.hidden = !box.childElementCount;
+  });
+
   // The result of a move, read out by screen readers: "#12 → Ready, 2 of 5".
   function announce(text) { if (ui.root) ui.root.querySelector('.bv-said').textContent = text ? ` · ${text}` : ''; }
   function placeText(id) {
@@ -379,11 +507,12 @@
     else stepState(item, step);
   }
 
-  function menu(anchor, item) {
+  // `given`: other entries than the moves (the resolve choice of a sync conflict).
+  function menu(anchor, item, given) {
     closeMenu();
     const box = el('div', 'bv-menu');
     box.setAttribute('role', 'menu'); box.setAttribute('aria-label', `#${item.id}`);
-    const entries = [...moves(item), ...hooks.menu.flatMap(extend => extend(item)), ['Open details', () => open(item)]];
+    const entries = given || [...moves(item), ...hooks.menu.flatMap(extend => extend(item)), ['Open details', () => open(item)]];
     for (const [label, action, disabled] of entries) {
       const entry = el('button', 'bv-menu-item', label);
       entry.type = 'button'; entry.setAttribute('role', 'menuitem'); entry.disabled = Boolean(disabled);
@@ -609,7 +738,7 @@
   // its Link list offers). Not when only the time of the git check moves on.
   function shownKey(item) {
     const live = item.live && item.live.git ? { ...item.live, git: { ...item.live.git, checked_at: null } } : item.live;
-    return JSON.stringify([item.updated_at, live, item.blockers, offered(item)]);
+    return JSON.stringify([item.updated_at, live, item.blockers, offered(item), item.external, item.conflict, item.gone]);
   }
   // The open decisions of the item's project and the project-less ones, from the page's state
   // (app.js), which the page reloads before each render of the board.
@@ -689,7 +818,7 @@
 
   const ACTIONS = { add: 'added', edit: 'edited', state: 'moved', place: 'moved', move: 'reordered', dispatch: 'dispatched',
     restore: 'put back: the dispatch could not be sent', unrecorded: 'changed by an older version',
-    link: 'linked', unlink: 'unlinked' };
+    link: 'linked', unlink: 'unlinked', resolve: 'sync conflict resolved' };
   // Fields shown by name; any other is shown as it comes: [old, new] as a change, a text as it is
   // (the merge's `commit`, an item's `source`).
   const FIELDS = { title: 'title', agent_id: 'agent', branch: 'branch', decision: 'decision' };

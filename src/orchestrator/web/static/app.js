@@ -466,7 +466,7 @@ function buildView() {
 // agents until it is closed, the tab also in the browser's storage.
 
 const DETAILS_NAME = 'Settings & usage';
-const DETAIL_GROUPS = [['capabilities', 'Capabilities'], ['usage', 'Usage'], ['about', 'About'], ['changes', 'Changes']];
+const DETAIL_GROUPS = [['capabilities', 'Capabilities'], ['usage', 'Usage'], ['about', 'About'], ['changes', 'Changes'], ['profile', 'Profile']];
 let detailsOpen = false;
 // The group the user chose. A group that is not shown (a hidden panel, an empty capabilities
 // box) is skipped while it stays hidden, and comes back when it is shown again.
@@ -501,7 +501,8 @@ function buildDetails(caps) {
   const runsWrap = el('div', 'table-wrap'); runsWrap.append(runs);
   const facts = el('dl'); facts.id = 'facts';
   const changes = el('pre'); changes.id = 'changes';
-  const content = { capabilities: [caps], usage: [usage, runsWrap], about: [facts], changes: [changes] };
+  const profile = el('div', 'profile-box'); profile.id = 'profileBox';
+  const content = { capabilities: [caps], usage: [usage, runsWrap], about: [facts], changes: [changes], profile: [profile] };
   const tabs = el('div', 'detail-tabs'), panels = [];
   tabs.id = 'details-tabs';
   tabs.setAttribute('role', 'tablist');
@@ -567,6 +568,71 @@ function syncDetailTabs() {
     const panel = $(`details-${name}`);
     panel.classList.toggle('active', on);
     panel.hidden = !on;
+  }
+  if (active === 'profile' && detailShown('profile')) loadProfile(false);
+}
+
+// -- the Profile tab of a lead: its project's profile, read only ---------------------------
+// Loaded when the tab is shown for another project than the one drawn, and on Refresh; never
+// by a poll. Every value goes into the page as text (el).
+
+let profileProject = null;  // the project of the lead shown, when the agent is a lead
+
+async function loadProfile(again) {
+  const box = $('profileBox'), name = profileProject;
+  if (!box || !name || (!again && box.dataset.for === name)) return;
+  box.dataset.for = name;
+  box.replaceChildren(el('p', 'empty-note', 'Loading…'));
+  try {
+    const data = await call(`/api/projects/${encodeURIComponent(name)}/profile`);
+    if (profileProject === name) renderProfile(box, name, data);
+  } catch (error) {
+    if (profileProject === name) box.replaceChildren(el('p', 'empty-note', `Cannot read the profile: ${error.message}`));
+  }
+}
+
+function renderProfile(box, name, data) {
+  const { status, drift } = data, facts = el('dl');
+  const fact = (key, value) => { if (value) facts.append(el('dt', '', key), el('dd', '', String(value))); };
+  fact('State', status.state);
+  fact('File', `${status.file.path}${status.file.exists ? '' : ' (none)'}`);
+  if (status.approval) fact('Approved', `${status.approval.sha256.slice(0, 12)} at ${status.approval.approved_at}`);
+  fact('Pinned', Object.entries(status.approval?.pins || {}).map(([key, pin]) => `${key} (${(pin.sha256 || '').slice(0, 12)})`).join(', '));
+  fact('Not pinned', (status.approval?.unpinned || []).join(', '));
+  fact('Errors', status.file.errors.join('; '));
+  fact('MCP servers', status.approval?.server_risk);
+  const parts = [facts];
+  if (drift.approved) {
+    const lines = drift.drift.map(d => `${d.kind} ${d.key}: ${d.what}${d.detail ? ` (${d.detail})` : ''}`);
+    parts.push(el('h4', '', 'Drift'), el('pre', '', lines.length ? lines.join('\n') : 'No drift.'));
+  }
+  const proposal = status.proposal;
+  if (proposal) {
+    parts.push(el('h4', '', `Proposal #${proposal.id}: waiting for decision #${proposal.decision_id}`));
+    const grants = Object.entries(proposal.grants || {}).map(([key, grant]) => `${key}  ${grant.path}  ${(grant.sha256 || '').slice(0, 12)}\n`
+      + (typeof grant.content === 'string' ? grant.content : JSON.stringify(grant.content, null, 2)));
+    if (grants.length) parts.push(el('pre', '', grants.join('\n\n')));
+    if (proposal.server_risk) parts.push(el('p', 'empty-note', proposal.server_risk));
+    if ((proposal.unpinned || []).length) parts.push(el('p', 'empty-note', `Not found: ${proposal.unpinned.join(', ')}`));
+    parts.push(el('pre', '', proposal.text || ''));
+  }
+  const found = el('div');
+  const actions = el('div', 'profile-actions');
+  actions.append(button('ghost', 'restore', 'Refresh', () => loadProfile(true)),
+    button('ghost', null, 'Discover', () => discoverInto(found, name)));
+  box.replaceChildren(actions, ...parts, found);
+}
+
+async function discoverInto(box, name) {
+  box.replaceChildren(el('p', 'empty-note', 'Reading the main checkout…'));
+  try {
+    const data = await call(`/api/projects/${encodeURIComponent(name)}/discover`);
+    const lines = data.items.map(item => `${item.kind}  ${item.name}${item.provider ? ` (${item.provider})` : ''}  ${item.path}`
+      + `${item.entry ? ` [${item.entry}]` : ''}${item.tracked === false ? '  checkout only' : ''}`);
+    box.replaceChildren(el('h4', '', `Discovered (base ${data.base_branch})`),
+      el('pre', '', lines.length ? lines.join('\n') : 'Nothing found.'), ...data.notes.map(note => el('p', 'empty-note', note)));
+  } catch (error) {
+    box.replaceChildren(el('p', 'empty-note', `Cannot discover: ${error.message}`));
   }
 }
 
@@ -687,7 +753,8 @@ function renderHeader(agent, setupFreshness = true) {
   const draft = !agent && selected === ORCH ? state.orchestrator_setup : null;
   $('detailsButton').hidden = !agent && !draft;
   // What the section can show for this agent: syncDetailTabs hides the rest, panels and tabs.
-  Object.assign(detailAvailable, { usage: Boolean(agent), about: Boolean(agent), changes: Boolean(agent?.changes) });
+  profileProject = agent?.role === 'lead' && agent.project ? agent.project : null;
+  Object.assign(detailAvailable, { usage: Boolean(agent), about: Boolean(agent), changes: Boolean(agent?.changes), profile: Boolean(profileProject) });
   syncDetailTabs();
   showDetails();
   // The code view: only for an agent with a worktree of its own (a branch).

@@ -27,7 +27,7 @@ from typing import Any, Literal
 
 from .models import ACTIVE, COMPACT, MESSAGE, NOTIFICATION, Run, RunStatus
 from .replies import run_reply
-from .store import Store, now, subtree_sql
+from .store import HEAD_WARNING, Store, now, subtree_sql
 
 SETTLE_SECONDS = 5.0  # a starting notification waits this long for more completions
 SETTLE_ENV = "ORCH_NOTIFY_DELAY"  # overrides SETTLE_SECONDS (tests set 0)
@@ -343,6 +343,13 @@ def render(conn: sqlite3.Connection, kids: list[Child], due_now: list[Child]) ->
         last = latest[kid.id]
         later = [shorts[other.id] for other in due_now[index + 1 :]]
         entry: dict[str, Any] = {"id": kid.id, "status": last.status.value, "branch": kid.branch}
+        warning = conn.execute(
+            "SELECT text FROM events WHERE run_id = ? AND kind = 'info' AND text LIKE ?"
+            " ORDER BY id DESC LIMIT 1",
+            (last.id, HEAD_WARNING + "%"),
+        ).fetchone()
+        if warning:  # the turn left its worktree on another branch
+            entry["warning"] = warning["text"]
         earlier = [run_id for run_id in kid.deliverable if run_id != last.id][-LISTED_IDS:]
         floor = len(_text([*shown, {**entry, "last_run": {}}], unshown + later, running))
         budget = min(AGENT_CHARS, MESSAGE_CHARS - floor - len(_compact(earlier)) - 200)

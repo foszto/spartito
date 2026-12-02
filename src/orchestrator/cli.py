@@ -10,11 +10,13 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
+import click
 import typer
+from typer.core import TyperGroup
 
-from . import __version__, autostart, capabilities, config, loadout, providers, roles
+from . import __version__, autostart, capabilities, config, loadout, profiles, providers, roles
 from . import mcp as mcp_servers
 from .core.access import Caller
 from .models import Agent
@@ -82,6 +84,27 @@ project_app = typer.Typer(
     no_args_is_help=True, rich_markup_mode=MARKUP, help="Manage projects (git repositories)."
 )
 app.add_typer(project_app, name="project")
+
+
+class ShowByDefault(TyperGroup):
+    """`project profile NAME` is `project profile show NAME`: a first argument that names no
+    command is the project."""
+
+    def resolve_command(self, ctx: click.Context, args: list[str]) -> Any:
+        if args and args[0] not in self.commands and not args[0].startswith("-"):
+            args = ["show", *args]
+        return super().resolve_command(ctx, args)
+
+
+profile_app = typer.Typer(
+    cls=ShowByDefault,
+    no_args_is_help=True,
+    rich_markup_mode=MARKUP,
+    help="The project profile, project.toml in the main checkout's Spartito folder: show,"
+    f" check, approve, revoke it and report its drift. `{CLI} project profile NAME` shows it. It"
+    " has no effect on agents yet.",
+)
+project_app.add_typer(profile_app, name="profile")
 config_app = typer.Typer(
     no_args_is_help=True,
     rich_markup_mode=MARKUP,
@@ -682,6 +705,220 @@ def project_rm(
     typer.echo(f"removed {result['removed']}{deleted}")
 
 
+# -- the project profile ----------------------------------------------------
+
+
+@project_app.command("discover")
+def project_discover(
+    name: str,
+    as_json: Annotated[bool, typer.Option("--json", help="Everything, as JSON.")] = False,
+) -> None:
+    """List what the project's main checkout defines for coding agents: agent definitions,
+    skills, slash commands, rules files, MCP servers, hooks, and task-file candidates, each
+    marked tracked (committed on the base branch, so in worktrees) or checkout only. Reads
+    files only and runs nothing from the repository."""
+    try:
+        found = orch().discover_project(name)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    data = found.to_dict()
+    if as_json:
+        typer.echo(json.dumps(data, indent=2, ensure_ascii=False))
+        return
+    typer.echo(f"base branch: {found.base_branch}")
+    if found.branches:
+        typer.echo(f"branches:    {', '.join(found.branches)}")
+    for item in data["items"]:
+        where = item["path"] + (f" [{item['entry']}]" if item.get("entry") else "")
+        mark = {True: "", False: "  (checkout only)", None: "  (tracked: unknown)"}[item["tracked"]]
+        who = f" {item['provider']}" if item.get("provider") else ""
+        typer.echo(f"{item['kind']:<10} {item['name']}{who}  {where}{mark}")
+        for table in item.get("headers") or []:
+            under = f" under {table['heading']!r}" if table.get("heading") else ""
+            typer.echo(f"{'':<10}   table{under}: {' | '.join(table['columns'])}")
+    if not data["items"]:
+        typer.echo("nothing found")
+    for note in data["notes"]:
+        typer.secho(f"note: {note}", fg=typer.colors.YELLOW)
+
+
+def profile_lines(profile: dict[str, Any]) -> list[str]:
+    """The profile's main points as shown before an approval and by `profile show`."""
+    lines = []
+    if profile.get("summary"):
+        lines.append(f"summary:   {one_line(profile['summary'], 200)}")
+    for slot, mapping in (profile.get("roles") or {}).items():
+        mapped = ", ".join(f"{k}={v}" for k, v in mapping.items() if k != "missing")
+        missing = mapping.get("missing", "builtin")
+        lines.append(f"role:      {slot}: {mapped or '-'} (missing: {missing})")
+    for source in profile.get("sources") or []:
+        where = source.get("url") or source.get("path") or ""
+        credential = f", credential {source['credential']}" if source.get("credential") else ""
+        lines.append(f"source:    {source.get('name')} ({source.get('kind')}{credential}) {where}")
+    servers = (profile.get("environment") or {}).get("mcp_servers") or []
+    if servers:
+        lines.append(f"mcp:       {', '.join(servers)}")
+    return lines
+
+
+@profile_app.command("show")
+def profile_show(
+    project: str,
+    as_json: Annotated[bool, typer.Option("--json", help="Everything, as JSON.")] = False,
+) -> None:
+    """Show the project's profile: its state (none, unapproved, approved, drift, reapprove),
+    the file and the approval that counts, and the profile that applies."""
+    try:
+        status = orch().profile_status(project)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    if as_json:
+        typer.echo(json.dumps(status.to_dict(), indent=2, ensure_ascii=False))
+        return
+    data = status.to_dict()
+    typer.echo(f"profile:   {status.state}")
+    typer.echo(f"file:      {data['file']['path']}" + ("" if status.file.exists else " (none)"))
+    if status.file.sha256:
+        typer.echo(f"sha256:    {status.file.sha256}")
+    if status.approval:
+        typer.echo(
+            f"approved:  {status.approval.sha256} at {status.approval.approved_at}"
+            f" (version {status.approval.version})"
+        )
+    if status.drift:
+        why = {"changed": "the file changed", "missing": "the file is gone"}.get(
+            status.drift, "the file has errors"
+        )
+        typer.secho(f"drift:     {why}; the approved copy applies", fg=typer.colors.YELLOW)
+    for error in status.file.errors:
+        typer.secho(f"error:     {error}", fg=typer.colors.RED)
+    if status.held:
+        typer.secho(
+            f"held:      {', '.join(status.held)} (known since the approval; approve again)",
+            fg=typer.colors.YELLOW,
+        )
+    if status.unknown or status.file.unknown:
+        typer.echo(f"unknown:   {', '.join(status.unknown or status.file.unknown)}")
+    if status.profile:
+        for line in profile_lines(status.profile):
+            typer.echo(line)
+        if data["approval"] and data["approval"]["server_risk"]:
+            typer.secho(f"servers:   {data['approval']['server_risk']}", fg=typer.colors.YELLOW)
+    elif status.state == "unapproved" and status.file.valid:
+        typer.echo(f"not applied until approved: {CLI} project profile approve {project}")
+    if status.proposal:
+        proposal = data["proposal"]
+        typer.echo(
+            f"proposal:  #{proposal['id']} sha256 {proposal['sha256']}, waiting for decision"
+            f" #{proposal['decision_id']} ({CLI} decide {proposal['decision_id']} ANSWER)"
+        )
+        for line in profile_lines(status.proposal.data):
+            typer.echo(f"  {line}")
+        for key, grant in proposal["grants"].items():
+            typer.echo(f"  grant:   {key}  {grant.get('path')}  sha256 {grant.get('sha256')}")
+            content = grant.get("content")
+            text = content if isinstance(content, str) else json.dumps(content, indent=2)
+            for line in text.rstrip().splitlines():
+                typer.echo(f"           | {line}")
+        for key in proposal["unpinned"]:
+            typer.secho(f"  not found: {key} (not pinned)", fg=typer.colors.YELLOW)
+        if proposal["server_risk"]:
+            typer.secho(f"  servers: {proposal['server_risk']}", fg=typer.colors.YELLOW)
+
+
+@profile_app.command("lint")
+def profile_lint(project: str) -> None:
+    """Check the project's profile file: syntax, types, known source kinds, paths. Keys this
+    version does not know are reported, not refused. Exits 1 on errors."""
+    try:
+        file = orch().lint_profile(project)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    if not file.exists:
+        raise fail(f"no profile file: {file.path}")
+    for key in file.unknown:
+        typer.secho(f"unknown key: {key} (kept, no effect)", fg=typer.colors.YELLOW)
+    for error in file.errors:
+        typer.secho(f"error: {error}", fg=typer.colors.RED, err=True)
+    if file.errors:
+        raise typer.Exit(1)
+    typer.echo(f"ok  {file.path}  sha256 {file.sha256}")
+
+
+@profile_app.command("approve")
+def profile_approve(
+    project: str,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Approve without asking.")] = False,
+) -> None:
+    """Approve the project's profile file as it is now. Only the latest approval counts: it
+    revokes the one before. The approved copy is kept, and applies while the file differs
+    from it (drift)."""
+    o = orch()
+    try:
+        file = o.lint_profile(project)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    if not file.valid or file.data is None:
+        reasons = "; ".join(file.errors) or "it is missing"
+        raise fail(f"cannot approve {file.path}: {reasons}")
+    typer.echo(f"file:      {file.path}")
+    typer.echo(f"sha256:    {file.sha256}")
+    for line in profile_lines(file.data):
+        typer.echo(line)
+    if file.unknown:
+        typer.secho(
+            f"unknown:   {', '.join(file.unknown)} (kept; a later version applies them only"
+            " after another approval)",
+            fg=typer.colors.YELLOW,
+        )
+    if (file.data.get("environment") or {}).get("mcp_servers"):
+        typer.secho(f"servers:   {profiles.SERVER_RISK}", fg=typer.colors.YELLOW)
+    if not yes and not typer.confirm("Approve this profile?"):
+        raise typer.Exit(1)
+    try:
+        status = o.approve_profile(project, file.sha256)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    typer.echo(f"approved {project}  sha256 {file.sha256}  (profile: {status.state})")
+
+
+@profile_app.command("drift")
+def profile_drift(
+    project: str,
+    as_json: Annotated[bool, typer.Option("--json", help="As JSON.")] = False,
+) -> None:
+    """Report how the project differs from its approved profile: a changed, missing or
+    invalid file, changed or vanished pinned MCP server entries and agent definitions, new
+    definitions, skills, commands or servers, and task-source files or columns gone."""
+    try:
+        found = orch().profile_drift(project)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    if as_json:
+        typer.echo(json.dumps(found.to_dict(), indent=2, ensure_ascii=False))
+        return
+    if not found.approved:
+        typer.echo(f"no approved profile (profile: {found.state})")
+        return
+    for line in found.lines():
+        typer.secho(f"drift: {line}", fg=typer.colors.YELLOW)
+    if not found.items:
+        typer.echo("no drift")
+    else:
+        typer.echo(f"approve the current state: {CLI} project profile approve {project}")
+
+
+@profile_app.command("revoke")
+def profile_revoke(project: str) -> None:
+    """Revoke the project's profile approval without approving another. The file stays; it
+    applies again only after a new approval."""
+    try:
+        revoked = orch().revoke_profile(project)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    typer.echo(f"revoked the approval of {project} (sha256 {revoked.sha256})")
+
+
 # -- settings ---------------------------------------------------------------
 
 
@@ -953,6 +1190,8 @@ def decide(
         raise fail(exc) from None
     chosen = result["decision"]["answer"]
     typer.echo(f"#{decision_id} answered: {chosen} -> {result['agent_id']}  run {result['run_id']}")
+    if "profile" in result:  # the decision of a profile proposal
+        typer.echo(f"profile: {result['profile']}")
 
 
 # -- task board -------------------------------------------------------------
@@ -992,16 +1231,35 @@ def board_list(
     except OrchestratorError as exc:
         raise fail(exc) from None
     lives = o.board_live(items) if live else {}
+    ages = o.source_ages(project)
+    external = o.board_links([item.id for item in items])
     if not items:
         typer.echo("the board is empty")
     heading = None
+    shown: set[str] = set()
     for item in items:
+        if item.project not in shown:
+            shown.add(item.project)
+            for source in ages.get(item.project, []):
+                typer.echo(f"{item.project} · source {source_age_text(source)}")
         if (item.project, item.state) != heading:
             heading = (item.project, item.state)
             typer.secho(f"{item.project} · {item.state}", bold=True)
-        typer.echo(board_line(item) + (board_live_text(lives[item.id]) if live else ""))
+        marks = board_external_text(external[item.id]) if item.id in external else ""
+        typer.echo(board_line(item) + marks + (board_live_text(lives[item.id]) if live else ""))
         if item.description:
             typer.echo(f"      {item.description.splitlines()[0][:100]}")
+
+
+def board_external_text(links: dict) -> str:
+    """ "  · PROJ-123 · conflict: title · removed upstream", what a task source says of it."""
+    ids = sorted({link["id"] for link in links["external"]})
+    parts = [", ".join(ids)]
+    if links["conflict"]:
+        parts.append(f"conflict: {', '.join(links['conflict'])}")
+    if links["gone"]:
+        parts.append("removed upstream")
+    return "".join(f"  · {part}" for part in parts if part)
 
 
 def board_live_text(live: dict) -> str:
@@ -1112,6 +1370,15 @@ def board_show(item_id: int) -> None:
         typer.echo(f"  from {source['agent_id']}, message {source['event_id']}")
     for blocker in detail.get("blockers", []):
         typer.echo(f"  blocked by decision #{blocker['id']}: {blocker['question']}")
+    for link in detail.get("external") or []:
+        where = f"  {link['url']}" if link["url"] else ""
+        gone = "  (removed upstream)" if link["gone"] else ""
+        typer.echo(f"  {link['source']}: {link['id']} · {link['status']}{where}{gone}")
+    for field, pair in (detail.get("conflict") or {}).items():
+        typer.echo(
+            f"  conflict in {field}: local {pair['local']!r}, upstream {pair['upstream']!r}"
+            f" ({CLI} board resolve {item['id']} --take local|upstream)"
+        )
     typer.secho("history", bold=True)
     for entry in detail["history"]:
         change = board_change(entry["changes"])
@@ -1179,6 +1446,74 @@ def board_dispatch(
     print_note(result.get("note"))
 
 
+@board_app.command("sync")
+def board_sync(
+    name: Annotated[
+        str | None, typer.Argument(metavar="[PROJECT]", help="One project (default: every one).")
+    ] = None,
+    project: ProjectOption = None,
+) -> None:
+    """Sync the board with the task sources of the project's approved profile (every
+    project with sources by default). With the dashboard server running this asks it to;
+    otherwise it syncs here, each project in a child process stopped after 60 s. Sources
+    are only read: nothing is written to them."""
+    name = name or project
+    o = orch()
+    requested = board_fail(lambda: o.request_sync(name))
+    if not requested["requested"]:
+        typer.echo("no project has task sources in an approved profile")
+        return
+    if requested["server"]:
+        names = ", ".join(requested["requested"])
+        typer.echo(f"requested: {names}; the dashboard server syncs within a minute")
+        return
+    for result in board_fail(lambda: o.sync_now(name)):
+        typer.echo(sync_text(result))
+
+
+@board_app.command("resolve")
+def board_resolve(
+    item_id: int,
+    take: Annotated[
+        str,
+        typer.Option(
+            "--take",
+            help="local: keep the board's values until upstream changes again;"
+            " upstream: write what the task sources say.",
+        ),
+    ],
+) -> None:
+    """Resolve an item's sync conflict with its task sources."""
+    done = board_fail(lambda: orch().resolve_board_item(item_id, take))
+    item = done["item"]
+    typer.echo(f"#{item.id} {item.project} · {item.state}: {', '.join(done['fields'])} ({take})")
+    typer.echo(board_line(item))
+
+
+def sync_text(result: dict) -> str:
+    """One project's sync as a line, with a line per failed source."""
+    name = result["project"]
+    if result.get("busy"):
+        return f"{name}: another sync of this project is running"
+    if result.get("timeout"):
+        return f"{name}: stopped at the deadline (timed out): {', '.join(result['sources'])}"
+    if result.get("error"):
+        return f"{name}: failed: {result['error']}"
+    merged = result.get("merged") or {}
+    counts = ", ".join(f"{key} {len(ids)}" for key, ids in merged.items() if ids) or "no change"
+    fetched = ", ".join(f"{source} {n} tasks" for source, n in result["fetched"].items())
+    lines = [f"{name}: {fetched or 'nothing fetched'}; {counts}"]
+    lines += [f"  {source}: {why}" for source, why in result["errors"].items()]
+    return "\n".join(lines)
+
+
+def source_age_text(source: dict) -> str:
+    """ "tasks: synced 2026-12-01T10:00:00+00:00" with its error, as the board header says."""
+    when = source["last_ok_at"] or "never"
+    text = f"{source['name']}: synced {when}"
+    return text + (f" · error: {source['error']}" if source["error"] else "")
+
+
 def board_dispatch_items(ids: list[int], project: str | None) -> None:
     result = board_fail(lambda: orch().dispatch_items(ids, project))
     for sent in result["results"]:
@@ -1231,6 +1566,13 @@ def spawn(
             ' "-chrome" off; comma-separated.',
         ),
     ] = None,
+    branch: Annotated[
+        str | None,
+        typer.Option(
+            help="A new branch for the agent's worktree instead of Spartito's own"
+            " (the project's naming convention)."
+        ),
+    ] = None,
 ) -> None:
     """Start a new agent on a task and return immediately."""
     try:
@@ -1242,7 +1584,7 @@ def spawn(
         agent, run = o.spawn(
             project, task, name=name, role=role, provider=provider, model=model, effort=effort,
             worktree=worktree, share_with=share, base=base, after=after, permission=permission,
-            capabilities=own, granter=calling_agent(o) if own else None,
+            capabilities=own, granter=calling_agent(o) if own else None, branch=branch,
         )  # fmt: skip
     except OrchestratorError as exc:
         raise fail(exc) from None
@@ -2142,6 +2484,137 @@ def mcp_serve() -> None:
     from .mcp_server import main
 
     main()
+
+
+# -- task-source credentials -----------------------------------------------------
+
+source_app = typer.Typer(
+    rich_markup_mode=MARKUP,
+    help="Task sources of project profiles: the credentials of issue trackers"
+    " (docs/board.md#issue-trackers).",
+)
+app.add_typer(source_app, name="source")
+credential_app = typer.Typer(
+    rich_markup_mode=MARKUP,
+    help="Credentials of task sources: each bound to an adapter kind and a host; the secret"
+    " in the keychain or a ${VAR}, never in the database.",
+)
+source_app.add_typer(credential_app, name="credential")
+
+
+def owner_only(action: str) -> Orchestrator:
+    """A credential is the owner's: refused in a `chat` session and in an agent's turn."""
+    if os.environ.get(CHAT_ENV):
+        raise fail(
+            f"`{CLI} source credential {action}` is refused in a `{CLI} chat` session: run it"
+            " in your own shell"
+        )
+    o = orch()
+    if calling_agent(o) is not None:
+        raise fail(f"`{CLI} source credential {action}` is the owner's: refused in an agent's turn")
+    return o
+
+
+def read_secret(auth: str) -> str:
+    """The secret from stdin when it is not a terminal, else from a prompt that does not
+    echo it. Never from the command line."""
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    what = "user:token" if auth == "basic" else "token"
+    return typer.prompt(f"secret ({what})", hide_input=True, prompt_suffix=": ")
+
+
+@credential_app.command("set")
+def credential_set(
+    name: Annotated[str, typer.Argument(help="The name a profile's `credential` gives.")],
+    kind: Annotated[
+        str, typer.Option("--kind", help="The source kind: a registered issue-tracker:<name>.")
+    ],
+    url: Annotated[
+        str, typer.Option("--url", help="The site (https only): it is sent to its host only.")
+    ],
+    auth: Annotated[
+        str,
+        typer.Option(
+            "--auth",
+            help="How the secret logs in: bearer (the default) sends a token as"
+            " `Authorization: Bearer`; basic sends user:token as `Authorization: Basic`.",
+        ),
+    ] = "bearer",
+    env: Annotated[
+        str | None,
+        typer.Option(
+            "--env",
+            help="Store only a reference to this environment variable of the service, ${VAR},"
+            " instead of a secret in the keychain.",
+        ),
+    ] = None,
+) -> None:
+    """Store a task source's credential, bound to its kind and to the URL's host. The secret
+    is read from stdin, or from a prompt that does not echo it, and goes into the keychain
+    (macOS: `security`; Linux: `secret-tool`); never on the command line, in the database or
+    in a log. With --env only the reference is stored, and the value is read from the
+    environment of the process that syncs (the dashboard server or the service) at each
+    fetch. Setting it again restarts a source its host refused. Example:
+    `{cli} source credential set tracker-main --kind issue-tracker:example --url
+    https://tracker.example.com --auth basic`"""
+    o = owner_only("set")
+    secret = None if env is not None else read_secret(auth)
+    try:
+        done = o.set_source_credential(name, kind, url, auth, secret=secret, env=env)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    shown = done["credential"]
+    typer.echo(
+        f"set {shown['name']} ({shown['kind']}, {shown['host']}, {shown['auth']}):"
+        f" {shown['storage']}"
+    )
+    for warning in done.get("warnings") or []:
+        typer.secho(f"warning: {warning}", fg=typer.colors.YELLOW, err=True)
+    if done["closed"]:
+        closed = ", ".join(f"#{n}" for n in done["closed"])
+        typer.echo(f"closed the decisions about its refusal: {closed}")
+
+
+@credential_app.command("rm")
+def credential_rm(name: str) -> None:
+    """Delete a credential and its keychain item. Profiles that name it keep the name; their
+    sources fail until a credential of the name is set again."""
+    o = owner_only("rm")
+    try:
+        done = o.remove_source_credential(name)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    typer.echo(f"removed {done['credential']['name']}")
+    if done["note"]:
+        typer.secho(f"note: {done['note']}", fg=typer.colors.YELLOW)
+
+
+@credential_app.command("list")
+def credential_list(
+    as_json: Annotated[bool, typer.Option("--json", help="As JSON.")] = False,
+) -> None:
+    """The credentials: name, kind, host, auth, where the secret is and the sources bound to
+    it. Never a secret."""
+    entries = orch().source_credentials()
+    if as_json:
+        typer.echo(json.dumps(entries, indent=2, ensure_ascii=False))
+        return
+    if not entries:
+        typer.echo(
+            f"no credentials; add one with `{CLI} source credential set NAME --kind KIND --url URL`"
+        )
+        return
+    columns = ["NAME", "KIND", "HOST", "AUTH", "STORAGE", "USED BY"]
+    rows = [
+        [e["name"], e["kind"], e["host"], e["auth"], e["storage"], ", ".join(e["used_by"]) or "-"]
+        for e in entries
+    ]
+    widths = [max(len(row[i]) for row in [columns, *rows]) + 2 for i in range(len(columns))]
+    for row in [columns, *rows]:
+        typer.echo(
+            "  " + "".join(f"{cell:<{w}}" for cell, w in zip(row, widths, strict=True)).rstrip()
+        )
 
 
 # -- cost reports and budgets -------------------------------------------------

@@ -13,10 +13,12 @@ from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
-from .. import board, config, decisions, git, notify, roles, settings
+from .. import bindings, board, config, decisions, git, notify, profiles, providers, settings
 from ..errors import ConfirmAgents, NeedsConfirmation, OrchestratorError
 from ..models import Agent, Project, RunStatus
+from ..sources import mirror
 from ..store import ARCHIVE_AUTO, ARCHIVE_MANUAL, Store
+from . import task_sync
 from .dispatch import LEAD_ROLE
 
 
@@ -59,7 +61,13 @@ def is_lead(orch: Facade, agent: Agent) -> bool:
         return True
     project = orch.store.get_project(agent.project) if agent.project else None
     try:
-        return roles.load(agent.role, project.path if project else None).lead
+        return bindings.role_for_agent(
+            agent,
+            project.path if project else None,
+            getattr(providers.PROVIDERS.get(agent.provider), "project_agents", None),
+        ).lead
+    except bindings.Refused:  # a project-bound role, which never leads
+        return False
     except Exception:
         return True
 
@@ -307,9 +315,10 @@ def remove_project(
     exactly those agents, as ConfirmAgents named them (else, or when they changed since, it
     is raised again): they are deleted as `remove` deletes one (record, conversation,
     worktree), their branches kept. Then the project's board items (with their history,
-    sources and links) and all its decisions, open and closed, are deleted, and its settings,
-    its budget and its empty worktrees folder go with the registration. Not one transaction:
-    a failure on the way says what is done and that running it again completes it. Returns
+    sources and links), all its decisions, open and closed, and its profile approvals are
+    deleted, and its settings, its budget and its empty worktrees folder go with the
+    registration. Not one transaction: a failure on the way says what is done and that
+    running it again completes it. Returns
     {removed, agents, branches, board_items, decisions}: the agents deleted, the branches
     kept, the item and decision ids deleted."""
     if isinstance(confirm, (bool, str)):
@@ -351,13 +360,18 @@ def remove_project(
         )
     removed: list[str] = []
     try:
-        # An agent sharing a worktree first: its owner's removal is refused while it is there.
-        for agent in sorted(agents, key=lambda agent: agent.owns_worktree):
-            orch.remove(agent.id)
-            removed.append(agent.id)
-        items = board.delete_project(orch.store, project.name)
-        deleted = decisions.delete_project(orch.store, project.name)
-        orch.store.delete_project(project.name)  # with its settings and budget
+        # Under its sync lock, taken first: a sync running now would add its items and rows
+        # back, and a wait that times out must not leave the agents deleted.
+        with task_sync.project_lock(project.name):
+            # An agent sharing a worktree first: its owner's removal is refused while it is.
+            for agent in sorted(agents, key=lambda agent: agent.owns_worktree):
+                orch.remove(agent.id)
+                removed.append(agent.id)
+            items = board.delete_project(orch.store, project.name)
+            deleted = decisions.delete_project(orch.store, project.name)
+            profiles.delete_project(orch.store, project.name)
+            mirror.delete_project(orch.store, project.name)  # its task sources' rows
+            orch.store.delete_project(project.name)  # with its settings and budget
     except Exception as exc:
         done = f"agents deleted so far: {', '.join(removed)}" if removed else "no agent deleted"
         reason = exc.args[0] if isinstance(exc, OrchestratorError) and exc.args else repr(exc)

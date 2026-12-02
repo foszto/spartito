@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
-from .. import config, providers, roles, settings
+from .. import bindings, config, providers, settings
 from ..errors import OrchestratorError
 from ..models import COMPACT, Agent, Run
 from ..store import Store
@@ -76,8 +76,12 @@ def compact_prompt(store: Store, agent: Agent, instructions: str | None) -> str:
 def _is_lead(store: Store, agent: Agent) -> bool:
     project = store.get_project(agent.project) if agent.project else None
     try:
-        return roles.load(agent.role, project.path if project else None).lead
-    except KeyError:
+        return bindings.role_for_agent(
+            agent,
+            project.path if project else None,
+            getattr(providers.PROVIDERS.get(agent.provider), "project_agents", None),
+        ).lead
+    except KeyError, bindings.Refused:
         return False
 
 

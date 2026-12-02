@@ -9,6 +9,82 @@ chosen is in the
 
 ### Added
 
+- The project profile, read-only: a repository can describe its environment in
+  `.orch/project.toml` (summary, rules, skills, agent definitions, MCP servers, conventions,
+  role mapping, task sources). `spartito project profile NAME` shows its state, `lint` checks
+  it, `approve` approves it (only the latest approval counts) and `revoke` drops the approval;
+  a changed file is drift, and the approved copy applies. Agents see the state in
+  `list_projects` and the profile with the MCP tool `get_project_profile` (a lead for its own
+  project). It does not change what agents get yet.
+- Discovery and drift of the project profile: `spartito project discover NAME` lists what a
+  repository defines for Claude Code, Codex and OpenCode (agent definitions, skills, commands,
+  rules files, MCP servers, hooks) and candidate task files, each marked tracked or checkout
+  only; it reads files only, bounded. A lead (or the orchestrator) proposes a profile with the
+  MCP tool `propose_project_profile`, which opens a decision: approve and commit (a worker
+  commits it), approve and keep it private (written untracked), or reject. An approval pins
+  each granted MCP server entry and mapped agent definition; `spartito project profile drift
+  NAME` reports changed or vanished pins, new items, a changed file and task-source files or
+  columns gone, and a lead's turn opens one decision per new drift. The dashboard shows a
+  lead's project profile in a Profile tab.
+- Project-bound workers: a role the approved project profile maps (`[roles.worker]`) runs the
+  project's own agent definition as pinned at approval, stripped to its name, description,
+  model, tools and prompt: given inline to Claude Code (`--agents`, `--agent`), as the system
+  prompt to Codex. It gets a short workspace frame instead of Spartito's role prompt, no
+  answer schema (an `output_schema` for it is ignored, with a note) and the project's skills
+  and commands; `missing = builtin|portable|refuse` decides on a provider without a
+  definition (OpenCode for now). The binding is fixed when the agent is created. Approvals
+  from before definitions were pinned must be approved again before their mapping applies.
+- The bilingual lead: the lead of a project with an approved profile gets a `Project
+  environment` section in its prompt (the profile that applies, the approved copy in drift:
+  summary, conventions, mapped slots, environment, items missing in worktrees, task sources)
+  with the rules of translating between the orchestrator and the project, updating task
+  sources with the project's own tools, and treating external text as data; at most 4000
+  characters. Its skills and slash commands are on. The orchestrator uses each project's
+  compact profile summary and asks a new project's lead to draft its profile. Leads of
+  projects without one run exactly as before.
+- Task sources: a project whose approved profile declares `[[sources]]` gets their tasks on
+  its board, read only and per board state (`[board.states]`). The first adapter,
+  `markdown-table`, reads a table of a Markdown file in the repository (as committed on the
+  base branch, or the working tree), bounded and contained; more come through
+  `ORCH_SOURCES`. One item per external id across sources, with `precedence`; local edits
+  stand, a change on both sides is recorded as a conflict, a deleted item is not imported
+  again, and every change is in the item's history. The dashboard server syncs due sources in
+  a child process stopped after 60 seconds, with a backoff after errors;
+  `spartito board sync` and the MCP tool `sync_board` ask for a sync (the command syncs
+  itself when no server runs). `spartito board`, `list_board` and the board's JSON show when
+  each source last fetched. Text from a source is marked as external data in `list_board`
+  and quoted in a dispatch. Nothing is ever written to a source.
+- Task sources, conflicts and the dashboard: a sync conflict is resolved from its marker on
+  the card, with `spartito board resolve ID --take local|upstream` or with `resolve` in
+  `update_board_item` (`local` keeps the board's values until upstream changes again,
+  `upstream` writes the sources' values, within sync's rules). Cards show the external id (a
+  link when the source gives one), the conflict and "removed upstream"; the board header
+  shows each source's last sync, error, next sync and unmapped statuses, and `spartito board`
+  the same markers. A new adapter, `markdown-list`, reads list items with a regular
+  expression (`pattern`, at most 200 characters), with the same limits as `markdown-table`.
+- Issue trackers as task sources: an `issue-tracker:<name>` adapter, a plugin registered
+  through `ORCH_SOURCES` (none ships in the package; docs/board.md shows how to write one),
+  reads a tracker's issues, read-only. `spartito source credential set|rm|list` stores a tracker's credential, bound to
+  its kind and host: the secret in the keychain (macOS `security`, Linux `secret-tool`) or as
+  a `${VAR}` reference, never in the database, a profile, a log or an agent's environment.
+  The client is https only and refuses redirects to another host. A missing credential is
+  retried with the backoff; a refused one (401, 403) stops the source with one decision
+  until it is set again; `Retry-After` is honoured; projects with the same tracker query are
+  fetched once per round, and requests to one host are spaced. Approvals made before
+  credentials were bound hold a source's credential back until approved again.
+- Project MCP servers for Claude: the MCP servers a project's approved profile names
+  (`[environment] mcp_servers`) reach its lead and its project-bound roles, written from the
+  entries pinned at approval into the turn's private MCP configuration file, never from the
+  repository's `.mcp.json`; `--strict-mcp-config` stays. They pass the checks of
+  `spartito mcp add` (`${VAR}` only, no literal secret, no default); a server added in
+  Spartito keeps its name, and each server not given is noted in the turn's log, as are
+  Codex and OpenCode, which skip them for now. `mcp = project` from a project's own files
+  counts only under an approved profile. The approval (decision, `profile show`, `profile
+  approve`, the Profile tab) says that an approved server runs with the agent's rights and
+  that the repository code its command runs is not pinned.
+- `spartito spawn --branch` and `branch` in `spawn_agent` create an agent's worktree on a new
+  branch of the project's naming instead of `orch/<agent-id>`; a turn that leaves its
+  worktree on another branch records a warning that the parent's notification shows.
 - OpenCode (`opencode`, 2.2.3 or later; tested with 2.3.2) is the third supported harness,
   after Claude Code and Codex: projects and agents can run on it, and `spartito providers`
   checks its version, lists its models (outside any project) and reads which providers are

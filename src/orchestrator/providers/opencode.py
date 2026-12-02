@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import config
-from . import kit, locate
+from . import kit, locate, scan
 from .base import REFERENCE, Agent, Event, Invocation, RunContext, Usage, brief, wired
 
 DEFAULT_PERMISSION = "default"  # no --auto: every `ask` is rejected and the turn goes on
@@ -324,6 +324,11 @@ class OpencodeProvider:
     login_args = ("auth", "list", "--standalone", "--format", "json")
     reports_cost = True
     role_prompt = "every_turn"
+    # Not verified that an agent in the turn's configuration wins over the worktree's
+    # .opencode/agent file, nor that the turn's deny rules hold for one selected with
+    # --agent (live checks 3 and 4, docs/project-environments-design.md, §5): a mapped
+    # role's `missing` rule decides.
+    project_agents = None
     limits = (
         "asks for an answer schema in the prompt without enforcing it",
         "cannot compact: opencode compacts on its own, and that is not reported",
@@ -438,6 +443,20 @@ class OpencodeProvider:
 
     def parse(self, line: str) -> list[Event]:
         return Stream().feed(line)
+
+    def discover(self, project_path: str | Path) -> scan.Inventory:
+        """OpenCode's conventions in a main checkout, read only (scan.py): agents
+        (`.opencode/agent/*.md` and `agent` in `opencode.json`), commands
+        (`.opencode/command/*.md` and `command`), the `mcp` entries and AGENTS.md."""
+        root, found = Path(project_path), scan.Inventory()
+        scan.markdown_dir(root, ".opencode/agent", scan.AGENT, self.name, found)
+        scan.markdown_dir(root, ".opencode/command", scan.COMMAND, self.name, found,
+                          depth=scan.MAX_WALK_DEPTH, command_names=True)  # fmt: skip
+        for table, kind in (("agent", scan.AGENT), ("command", scan.COMMAND),
+                            ("mcp", scan.MCP_SERVER)):  # fmt: skip
+            scan.entries(root, "opencode.json", table, kind, self.name, found)
+        scan.rule(root, "AGENTS.md", self.name, found)
+        return found
 
     def attach_command(self, agent: Agent) -> list[str]:
         return ["opencode", "--session", agent.session_id or ""]

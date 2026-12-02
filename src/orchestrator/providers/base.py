@@ -123,6 +123,11 @@ class RunContext:
     # Where the turn's MCP configuration goes when it has MCP servers from its wirings
     # (Claude: a file, see Invocation.private_files); None: the caller writes no file.
     mcp_config: Path | None = None
+    # A project-bound agent's definition, for a provider that selects one by name
+    # (`project_agents` "inline" or "worktree", bindings.py): {"name": ..., "definition":
+    # {description, prompt, tools, model} to give inline, or None to select the worktree's
+    # own file}. None: no project agent (the system prompt is the whole prompt).
+    project_agent: dict[str, Any] | None = None
 
 
 @dataclass
@@ -197,6 +202,12 @@ class Provider(Protocol):
     #                                   not list may work (`unknown`, the text the reason);
     #                                   None: it cannot tell (login not checked)
     #   reports_cost: bool | None       whether its turns report a cost; None: not said
+    #   project_agents: str | None      how it runs a project's own agent definition
+    #                                   (bindings.py): "inline" (given in the turn and
+    #                                   selected), "prompt" (its prompt is the system
+    #                                   prompt), "worktree" (the worktree's file, selected
+    #                                   by name, when it is as approved); None (default):
+    #                                   not at all, the role's `missing` rule decides
     #   role_prompt: str | None         "every_turn" or "first_turn": when it gets the role
     #                                   prompt; None: not said
     #   limits: tuple[str, ...]         what it does not support, one phrase each
@@ -215,6 +226,12 @@ class Provider(Protocol):
     #   stream() -> TurnStream
     #       A new reader for one turn's output (kit.JsonLines is one). Default: each line
     #       through `parse`, nothing at the end of the stream (turn_stream).
+    #
+    #   discover(project_path) -> scan.Inventory
+    #       What the provider's conventions define in a project's main checkout (agent
+    #       definitions, skills, commands, rules files, MCP servers), read only and bounded
+    #       with providers/scan.py; never runs anything. A provider without it adds nothing
+    #       to `project discover`.
     #
     # Optional facts, looked up with getattr:
     #   credit: kit.Credit              how its agents credit the CLI (pull requests, commit

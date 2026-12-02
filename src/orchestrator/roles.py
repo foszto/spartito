@@ -3,6 +3,10 @@
 Lookup order, first hit wins:
   <project>/.orch/roles/<name>.md  ->  $ORCH_HOME/roles/<name>.md  ->  packaged defaults
 
+A slot the project's approved profile maps wins over all of them (bindings.load_role): a
+project-bound role, with no prompt or schema of Spartito's; the agent runs the project's own
+pinned definition inside a workspace frame (runner.py).
+
 Frontmatter keys (all optional):
   description  one line shown in listings
   lead         "true" gives the agent the orchestrator MCP tools so it can run sub-agents
@@ -26,10 +30,13 @@ import json
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from . import config
 from .loadout import KEYS as LOADOUT_KEYS
+
+if TYPE_CHECKING:
+    from .bindings import Binding, Choice
 
 
 @dataclass
@@ -44,6 +51,11 @@ class Role:
     loadout: dict[str, str] = field(default_factory=dict)  # declared loadout keys only
     source: str = ""  # the role file, for error messages
     output_schema: str | None = None  # schema file name; None: free text
+    # A slot the project's approved profile maps to its own agent definitions: what they
+    # are per provider and the `missing` rule (bindings.py); None: a Spartito role.
+    binding: Binding | None = None
+    # For a bound agent's turn: the definition it runs with and how (bindings.Choice).
+    definition: Choice | None = None
 
 
 class SchemaError(Exception):
@@ -170,6 +182,8 @@ def output_schema(role: Role, project_path: str | Path | None = None) -> dict | 
 
 
 def load(name: str, project_path: str | Path | None = None) -> Role:
+    """The Spartito role `name`, looked up as the module docstring says. A slot the
+    project's approved profile maps is bindings.load_role's. Raises KeyError."""
     for path in _user_files(f"{name}.md", project_path):
         if path.is_file():
             return _parse(name, path.read_text(encoding="utf-8"), str(path))

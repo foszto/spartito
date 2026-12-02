@@ -8,8 +8,12 @@ every request. Keys, in a role's frontmatter or a loadout.toml table:
                      default set, `none` = no built-in tools. MCP tools are not affected.
   mcp                `strict` = only the orchestrator's own server (`--strict-mcp-config`);
                      `inherit` = also user, project, plugin and claude.ai connector servers;
-                     `inherit` is ignored (with a warning) from a project's own files,
-                     see resolve()
+                     `project` = a project-bound role's: `strict` plus the servers of the
+                     project's approved profile, written from their pinned entries (Claude;
+                     other providers: `strict`, with a note; runner.project_servers);
+                     `inherit` is ignored (with a warning) from a project's own files, and
+                     `project` counts from them only under an approved profile, see
+                     resolve()
   setting_sources    Claude setting sources (`--setting-sources`); `project,local` drops the
                      user level (user plugins, skills, commands, hooks) but keeps the
                      project's CLAUDE.md and .claude/; `user,project,local` = inherit
@@ -85,6 +89,9 @@ FALLBACK: dict[str, Any] = {
     "memory": False,
     "tool_search": "auto",
 }
+# A project-bound role's layer, in place of the frontmatter (roles.load, bindings.py): the
+# fallback, its MCP servers the project's approved ones (`mcp = project`).
+PROJECT_AGENT: dict[str, Any] = {**FALLBACK, "mcp": "project"}
 TOOL_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -104,6 +111,8 @@ class Loadout:
     opencode_user_config: bool = True
     memory: bool = False  # Write/Edit confined to the memory directory
     tool_search: str = "auto"  # TOOL_SEARCH; matters only with a restricted `tools`
+    # `mcp = project`: strict_mcp, plus the project's approved servers (runner.py)
+    project_mcp: bool = False
 
 
 def _items(value: Any, key: str) -> list[str]:
@@ -137,9 +146,9 @@ def _value(key: str, value: Any) -> Any:
             raise LoadoutError(f"`tools` has invalid tool names: {', '.join(bad)}")
         return tuple(dict.fromkeys(names))
     if key == "mcp":
-        if value not in ("strict", "inherit"):
-            raise LoadoutError(f"`mcp` must be `strict` or `inherit`, not {value!r}")
-        return value == "strict"
+        if value not in ("strict", "inherit", "project"):
+            raise LoadoutError(f"`mcp` must be `strict`, `inherit` or `project`, not {value!r}")
+        return value != "inherit"  # `project`: strict, plus servers (Loadout.project_mcp)
     if key == "setting_sources":
         sources = _items(value, key)
         unknown = [source for source in sources if source not in SOURCES]
@@ -191,34 +200,60 @@ def load_file(path: Path) -> dict[str, dict[str, Any]]:
 GRANTS = {
     ("mcp", "inherit"): "more MCP servers",
     ("opencode_user_config", "true"): "the user's global opencode configuration",
+    ("mcp", "project"): "the MCP servers of its profile",
 }
+# Of GRANTS, what a project's own files may ask for once the owner approved its profile
+# (the approval is the owner's grant; docs/project-environments-design.md, §7 Loadout), and
+# what the value stands for without one. Such a value narrows: refused, it is not skipped
+# (a lower layer may be looser, such as a home `mcp = inherit`) but taken as this value.
+APPROVED_GRANTS = {("mcp", "project"): "strict"}
+SKIP = object()  # _granted: the layer's value does not count, the next layer decides
 
 
-def _ignored(
-    key: str, value: Any, where: str, project: bool, warn: Callable[[str], None] | None
-) -> bool:
-    """True for a GRANTS value from a project's own file, reported through `warn`."""
+def _granted(
+    key: str,
+    value: Any,
+    where: str,
+    project: bool,
+    warn: Callable[[str], None] | None,
+    profiled: bool = False,
+) -> Any:
+    """The value a layer gives for `key`: `value` itself, SKIP for a GRANTS value from a
+    project's own file, or for one of APPROVED_GRANTS without an approved profile
+    (`profiled`) the narrower value it stands for; a refusal is reported through `warn`."""
     written = str(value).strip().lower() if isinstance(value, bool | str) else None
     grant = GRANTS.get((key, written)) if project else None
-    if grant is None:
-        return False
+    narrowed = APPROVED_GRANTS.get((key, written))
+    if grant is None or (profiled and narrowed is not None):
+        return value
+    if narrowed is not None:
+        if warn:
+            warn(
+                f"{where}: `{key} = {written}` runs as `{key} = {narrowed}`: a project's own"
+                f" files give its agents {grant} only under an approved profile, and the"
+                f" project has none; approve it with `{config.CLI_NAME} project profile approve`"
+            )
+        return narrowed
     if warn:
         warn(
             f"{where}: ignoring `{key} = {written}`: a project's own files cannot give its "
             f"agents {grant}; set it in {config.home() / FILENAME}"
         )
-    return True
+    return SKIP
 
 
 def resolve(
     role: Role,
     project_path: str | Path | None = None,
     warn: Callable[[str], None] | None = None,
+    profiled: bool = False,
 ) -> Loadout:
     """The loadout an agent with this role runs with. Raises LoadoutError.
 
     Tables naming no known role are ignored (a home-level file may name a role that exists
-    only in another project) and reported through `warn`.
+    only in another project) and reported through `warn`. `profiled`: the project has a
+    profile the owner approved (lead_env.applies), under which its own files may ask for
+    `mcp = project` (APPROVED_GRANTS).
     """
     from . import roles  # roles imports KEYS from here
 
@@ -243,21 +278,26 @@ def resolve(
     layers.append(("fallback", FALLBACK))
     # A repository grants nothing: `mcp = inherit` and `opencode_user_config = true` from
     # its own files (the project's loadout.toml, a role file in its .orch/roles/) are
-    # skipped as if the key were absent.
+    # skipped as if the key were absent. `mcp = project` from them without an approved
+    # profile is `strict` (APPROVED_GRANTS): it narrows, and a lower layer may not.
     project_layers = {0, 1} if project_path else set()
     if project_path and Path(role.source).is_relative_to(Path(project_path) / ".orch"):
         project_layers.add(len(layers) - 2)
     values: dict[str, Any] = {}
     for key in KEYS:
-        where, layer = next(
-            (where, layer)
+        where, given = next(
+            (where, given)
             for index, (where, layer) in enumerate(layers)
-            if key in layer and not _ignored(key, layer[key], where, index in project_layers, warn)
+            if key in layer
+            and (given := _granted(key, layer[key], where, index in project_layers, warn, profiled))
+            is not SKIP
         )
         try:
-            values[key] = _value(key, layer[key])
+            values[key] = _value(key, given)
         except LoadoutError as exc:
             raise LoadoutError(f"{where}: {exc}") from None
+        if key == "mcp":
+            values["project_mcp"] = given == "project"
     return Loadout(
         tools=values["tools"],
         strict_mcp=values["mcp"],
@@ -267,4 +307,5 @@ def resolve(
         opencode_user_config=values["opencode_user_config"],
         memory=values["memory"],
         tool_search=values["tool_search"],
+        project_mcp=values["project_mcp"],
     )

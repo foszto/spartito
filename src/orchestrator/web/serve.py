@@ -83,12 +83,17 @@ def make(host: str, port: int) -> Server:
 def serve(server: Server, sock: socket.socket | None = None) -> None:
     """Run `server` until it is told to exit (Ctrl-C, or `should_exit` from another thread),
     on `sock` when given (already bound) or on its own host and port. Exits with uvicorn's
-    code when it could not start, as `uvicorn.run` does."""
+    code when it could not start, as `uvicorn.run` does. While it runs, the task-source
+    timer starts due syncs, each in a child process (core/task_sync.py)."""
+    from ..service import Orchestrator
+
+    timer = Orchestrator.sync_timer().start()
     try:
         server.run(sockets=[sock] if sock is not None else None)
     except KeyboardInterrupt:
         pass
     finally:
+        timer.stop()
         server.forget()
     if not server.started:
         sys.exit(STARTUP_FAILURE)
